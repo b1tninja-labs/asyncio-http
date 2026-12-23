@@ -9,13 +9,16 @@ from __future__ import annotations
 
 from . import apps, cli, client, framing, session
 from .client import request
-from .framing import HTTPError, read_body
-from .session import BodyStream, Headers, Session, StreamResponse
+from .framing import ClientError, ClientResponseError, HTTPError, read_body
+from .session import BodyStream, ClientTimeout, Headers, Session, StreamResponse
 
 __version__ = "0.1.0"
 
 __all__ = [
     "BodyStream",
+    "ClientError",
+    "ClientResponseError",
+    "ClientTimeout",
     "HTTPError",
     "Headers",
     "Session",

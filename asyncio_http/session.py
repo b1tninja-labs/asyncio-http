@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json as jsonlib
 import ssl
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
+from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
-from .framing import MAX_HEADERS, MAX_LINE, HTTPError
+from .framing import MAX_HEADERS, MAX_LINE, ClientResponseError, HTTPError
 
-__all__ = ["BodyStream", "Headers", "Session", "StreamResponse"]
+__all__ = ["BodyStream", "ClientTimeout", "Headers", "Session", "StreamResponse"]
 
 _IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"})
 _BODYLESS_STATUS = frozenset({204, 304})
@@ -58,6 +60,16 @@ class Headers(Mapping[str, str]):
     def raw(self) -> list[tuple[str, str]]:
         """The fields as received, repeats and case intact."""
         return list(self._pairs)
+
+
+@dataclass(frozen=True)
+class ClientTimeout:
+    """aiohttp's name for the three bounds: ``total`` for the whole request, ``sock_read`` for each wait,
+    ``sock_connect`` for opening a connection."""
+
+    total: float | None = None
+    sock_read: float | None = None
+    sock_connect: float | None = None
 
 
 @dataclass(eq=False)
@@ -209,8 +221,39 @@ class StreamResponse:
         self.content = content
         self._conn = conn
 
+    @property
+    def ok(self) -> bool:
+        return self.status < 400
+
     async def read(self) -> bytes:
+        """The whole body."""
         return await self.content.read()
+
+    async def text(self, encoding: str | None = None, errors: str = "strict") -> str:
+        """The whole body decoded; the charset of ``Content-Type`` unless ``encoding`` is given, else UTF-8."""
+        if encoding is None:
+            ctype = self.headers.get("content-type", "")
+            encoding = "utf-8"
+            for part in ctype.split(";")[1:]:
+                name, _, value = part.partition("=")
+                if name.strip().lower() == "charset" and value.strip():
+                    encoding = value.strip().strip('"')
+        return (await self.read()).decode(encoding, errors)
+
+    async def json(self) -> object:
+        """The whole body parsed as JSON."""
+        return jsonlib.loads(await self.text())
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            raise ClientResponseError(self.status, self.reason, self.url)
+
+    def release(self) -> None:
+        """Give the connection up now: pooled if the body was read to the end, closed if not."""
+        if not self.content.at_eof():
+            self._conn.writer.close()
+
+    close = release
 
 
 class Session:
@@ -234,6 +277,10 @@ class Session:
         self._connect_timeout = connect_timeout
         self._idle: dict[tuple[str, str, int], list[_Conn]] = {}
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     async def __aenter__(self) -> Session:
         return self
@@ -298,20 +345,57 @@ class Session:
         *,
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, str] | None = None,
-        data: bytes | None = None,
-        timeout: float | None = None,
+        data: bytes | str | None = None,
+        json: object = None,
+        timeout: float | ClientTimeout | None = None,
         read_timeout: float | None = None,
     ) -> AsyncIterator[StreamResponse]:
-        """Send one request and yield the response once its header section has arrived."""
+        """Send one request and yield the response once its header section has arrived.
+
+        ``data`` is ``bytes`` or ``str`` (sent as UTF-8); ``json`` is serialised and sent with
+        ``Content-Type: application/json``. ``timeout`` is seconds or a :class:`ClientTimeout`.
+        """
         if self._closed:
             raise RuntimeError("the session is closed")
+        headers = dict(headers or {})
+        if json is not None:
+            if data is not None:
+                raise ValueError("pass data or json, not both")
+            data = jsonlib.dumps(json).encode()
+            if "content-type" not in {k.lower() for k in headers}:
+                headers["Content-Type"] = "application/json"
+        elif isinstance(data, str):
+            data = data.encode()
+        if isinstance(timeout, ClientTimeout):
+            read_timeout = timeout.sock_read if read_timeout is None else read_timeout
+            timeout = timeout.total
         async with asyncio.timeout(timeout):
-            resp = await self._send(method.upper(), url, headers or {}, params, data, read_timeout)
+            resp = await self._send(method.upper(), url, headers, params, data, read_timeout)
             try:
                 yield resp
             finally:
-                if not resp.content.at_eof():
-                    resp._conn.writer.close()
+                resp.release()
+
+    def get(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("GET", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("HEAD", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("PUT", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("DELETE", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.request("OPTIONS", url, **kwargs)
 
     async def _send(
         self,

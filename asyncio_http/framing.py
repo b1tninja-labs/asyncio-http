@@ -7,14 +7,36 @@ from __future__ import annotations
 
 import asyncio
 
-__all__ = ["MAX_HEADERS", "MAX_LINE", "HTTPError", "read_body", "read_line"]
+__all__ = [
+    "MAX_HEADERS",
+    "MAX_LINE",
+    "ClientError",
+    "ClientResponseError",
+    "HTTPError",
+    "read_body",
+    "read_line",
+]
 
 MAX_LINE = 65536
 MAX_HEADERS = 256
 
 
-class HTTPError(Exception):
+class ClientError(Exception):
+    """Base of every error this library raises itself (the name aiohttp uses for its own)."""
+
+
+class HTTPError(ClientError):
     """A malformed or unacceptable response."""
+
+
+class ClientResponseError(HTTPError):
+    """A response whose status the caller refused, raised by ``raise_for_status``."""
+
+    def __init__(self, status: int, message: str = "", url: str = "") -> None:
+        super().__init__(f"{status} {message}".strip() + (f", url={url!r}" if url else ""))
+        self.status = status
+        self.message = message
+        self.url = url
 
 
 async def read_line(reader: asyncio.StreamReader) -> bytes:

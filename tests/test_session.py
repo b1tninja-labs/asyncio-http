@@ -198,6 +198,75 @@ async def test_interim_response_is_skipped_and_head_has_no_body() -> None:
 async def test_closed_session_refuses_requests() -> None:
     s = Session()
     await s.close()
+    assert s.closed
     with pytest.raises(RuntimeError):
         async with s.request("GET", "http://127.0.0.1:1/"):
             pass
+
+
+async def _echo_server() -> tuple[asyncio.Server, str]:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                hd = await head(r)
+                n = 0
+                for line in hd.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        n = int(line.split(b":")[1])
+                body = await r.readexactly(n) if n else b""
+                path = hd.split(b" ", 2)[1]
+                if path.startswith(b"/missing"):
+                    w.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                else:
+                    out = b'{"echo": "' + body + b'"}'
+                    w.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+                        b"Content-Length: %d\r\n\r\n" % len(out) + out
+                    )
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+    return await serve(h)
+
+
+async def _snippet(session: object, base: str) -> tuple[int, str, object, bool]:
+    """One piece of code written against the aiohttp surface; the same text runs on both libraries."""
+    async with session.post(base + "/echo", data="hi") as resp:  # type: ignore[attr-defined]
+        status, text = resp.status, await resp.text()
+    async with session.get(base + "/echo") as resp:  # type: ignore[attr-defined]
+        data = await resp.json()
+    async with session.get(base + "/missing") as resp:  # type: ignore[attr-defined]
+        try:
+            resp.raise_for_status()
+            failed = False
+        except Exception as exc:
+            failed = getattr(exc, "status", None) == 404
+    return status, text, data, failed
+
+
+async def test_the_same_snippet_runs_on_aiohttp_and_asyncio_http() -> None:
+    aiohttp = pytest.importorskip("aiohttp")
+    server, base = await _echo_server()
+    async with server:
+        async with Session() as ours:
+            mine = await _snippet(ours, base)
+        async with aiohttp.ClientSession() as theirs:
+            reference = await _snippet(theirs, base)
+    assert mine == reference == (200, '{"echo": "hi"}', {"echo": ""}, True)
+
+
+async def test_json_param_and_client_timeout() -> None:
+    from asyncio_http import ClientTimeout
+
+    server, base = await _echo_server()
+    async with (
+        server,
+        Session() as s,
+        s.post(base + "/", json={"a": 1}, timeout=ClientTimeout(total=5)) as resp,
+    ):
+        assert resp.ok
+        assert resp.headers["content-type"].startswith("application/json")
+        await resp.read()
