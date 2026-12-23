@@ -1,0 +1,443 @@
+"""Session: persistent connections and streamed response bodies (RFC 9112 sections 6, 7 and 9).
+
+``client.request`` buffers a whole body and opens a connection per call. A :class:`Session` keeps idle
+connections for reuse, hands the caller the response as soon as the header section is read, and lets the
+caller read the body in pieces, which is what a multi-hundred-megabyte download needs. A connection goes
+back to the pool only when its body was read to the end and neither side asked to close it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ssl
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from types import TracebackType
+from urllib.parse import quote, urlencode, urlsplit
+
+from .framing import MAX_HEADERS, MAX_LINE, HTTPError
+
+__all__ = ["BodyStream", "Headers", "Session", "StreamResponse"]
+
+_IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"})
+_BODYLESS_STATUS = frozenset({204, 304})
+_STEP = 64 * 1024
+_USER_AGENT = "asyncio-http/0.1"
+
+
+class Headers(Mapping[str, str]):
+    """Response header fields: case-insensitive lookup, repeated fields joined with ``", "`` (RFC 9110 5.3)."""
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = list(pairs)
+
+    def __getitem__(self, key: str) -> str:
+        lowered = key.lower()
+        values = [v for k, v in self._pairs if k.lower() == lowered]
+        if not values:
+            raise KeyError(key)
+        return ", ".join(values)
+
+    def __iter__(self) -> Iterator[str]:
+        seen: set[str] = set()
+        for name, _ in self._pairs:
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                yield name
+
+    def __len__(self) -> int:
+        return len({k.lower() for k, _ in self._pairs})
+
+    def getall(self, key: str) -> list[str]:
+        """Every value of a field, in the order received."""
+        lowered = key.lower()
+        return [v for k, v in self._pairs if k.lower() == lowered]
+
+    def raw(self) -> list[tuple[str, str]]:
+        """The fields as received, repeats and case intact."""
+        return list(self._pairs)
+
+
+@dataclass(eq=False)
+class _Conn:
+    key: tuple[str, str, int]
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    reused: bool = False
+
+    def usable(self) -> bool:
+        return not (self.reader.at_eof() or self.writer.is_closing())
+
+    async def close(self) -> None:
+        self.writer.close()
+        with contextlib.suppress(OSError, ssl.SSLError):
+            await self.writer.wait_closed()
+
+
+class _NoResponseError(Exception):
+    """The peer closed a connection before sending a single byte of a response."""
+
+
+async def _line(reader: asyncio.StreamReader, *, first: bool = False) -> bytes:
+    try:
+        line = await reader.readuntil(b"\r\n")
+    except asyncio.LimitOverrunError as exc:
+        raise HTTPError("line too long") from exc
+    except asyncio.IncompleteReadError as exc:
+        if first and not exc.partial:
+            raise _NoResponseError from exc
+        raise HTTPError("connection closed mid-message") from exc
+    if len(line) > MAX_LINE:
+        raise HTTPError("line too long")
+    return line[:-2]
+
+
+class BodyStream:
+    """A response body, read as it arrives. ``read``, ``readany`` and ``readexactly`` return ``b""`` or raise
+    :class:`asyncio.IncompleteReadError` at the end, as :class:`asyncio.StreamReader` does."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        mode: str,
+        length: int,
+        read_timeout: float | None,
+        on_done: Callable[[bool], None],
+    ) -> None:
+        self._reader = reader
+        self._mode = mode  # "empty", "length", "chunked" or "close"
+        self._remaining = length
+        self._chunk_left = 0
+        self._read_timeout = read_timeout
+        self._on_done = on_done
+        self._eof = mode == "empty"
+        self._reusable = mode != "close"
+        if self._eof:
+            on_done(True)
+
+    def at_eof(self) -> bool:
+        return self._eof
+
+    def _finish(self, reusable: bool) -> None:
+        if not self._eof:
+            self._eof = True
+            self._on_done(reusable)
+
+    async def _next(self, limit: int) -> bytes:
+        if self._eof or limit <= 0:
+            return b""
+        async with asyncio.timeout(self._read_timeout):
+            return await self._piece(limit)
+
+    async def _piece(self, limit: int) -> bytes:
+        reader = self._reader
+        if self._mode == "length":
+            data = await reader.read(min(limit, self._remaining))
+            if not data:
+                raise HTTPError("truncated body")
+            self._remaining -= len(data)
+            if self._remaining == 0:
+                self._finish(True)
+            return data
+        if self._mode == "close":
+            data = await reader.read(limit)
+            if not data:
+                self._finish(False)
+            return data
+        # chunked
+        if self._chunk_left == 0:
+            size_line = (await _line(reader)).split(b";")[0].strip()
+            try:
+                size = int(size_line, 16)
+            except ValueError as exc:
+                raise HTTPError("bad chunk size") from exc
+            if size == 0:
+                while await _line(reader):  # trailer section
+                    pass
+                self._finish(True)
+                return b""
+            self._chunk_left = size
+        data = await reader.read(min(limit, self._chunk_left))
+        if not data:
+            raise HTTPError("truncated chunk")
+        self._chunk_left -= len(data)
+        if self._chunk_left == 0 and await _line(reader):
+            raise HTTPError("chunk not followed by CRLF")
+        return data
+
+    async def readany(self) -> bytes:
+        """Whatever the next read yields, up to 64 KiB; ``b""`` at the end of the body."""
+        return await self._next(_STEP)
+
+    async def read(self, n: int = -1) -> bytes:
+        """Up to ``n`` bytes (at least one unless the body is over), or the rest of the body for ``-1``."""
+        if n >= 0:
+            return await self._next(n)
+        parts = bytearray()
+        while chunk := await self._next(_STEP):
+            parts += chunk
+        return bytes(parts)
+
+    async def readexactly(self, n: int) -> bytes:
+        parts = bytearray()
+        while len(parts) < n:
+            chunk = await self._next(n - len(parts))
+            if not chunk:
+                raise asyncio.IncompleteReadError(bytes(parts), n)
+            parts += chunk
+        return bytes(parts)
+
+
+class StreamResponse:
+    """The status line and header section of a response, and its body as a :class:`BodyStream`."""
+
+    def __init__(
+        self,
+        status: int,
+        reason: str,
+        headers: Headers,
+        url: str,
+        content: BodyStream,
+        conn: _Conn,
+    ) -> None:
+        self.status = status
+        self.reason = reason
+        self.headers = headers
+        self.url = url
+        self.content = content
+        self._conn = conn
+
+    async def read(self) -> bytes:
+        return await self.content.read()
+
+
+class Session:
+    """Connections kept alive across requests (RFC 9112 section 9.3), and streamed responses.
+
+    ``async with Session() as s:`` then ``async with s.request("GET", url) as resp:``. The response is valid
+    inside the block; leaving it with the body unread closes that connection instead of pooling it.
+    ``timeout`` bounds the whole request, body included; ``read_timeout`` bounds each wait for the peer.
+    Redirects are not followed and bodies are not decompressed: the caller decides both.
+    """
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        max_idle_per_host: int = 4,
+        connect_timeout: float | None = None,
+    ) -> None:
+        self._ssl = ssl_context
+        self._max_idle = max_idle_per_host
+        self._connect_timeout = connect_timeout
+        self._idle: dict[tuple[str, str, int], list[_Conn]] = {}
+        self._closed = False
+
+    async def __aenter__(self) -> Session:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close every idle connection; later requests raise."""
+        self._closed = True
+        idle, self._idle = self._idle, {}
+        for conns in idle.values():
+            for conn in conns:
+                await conn.close()
+
+    def _ssl_context(self) -> ssl.SSLContext:
+        if self._ssl is None:
+            self._ssl = ssl.create_default_context()
+        return self._ssl
+
+    async def _connect(self, key: tuple[str, str, int]) -> _Conn:
+        scheme, host, port = key
+        tls = scheme == "https"
+        async with asyncio.timeout(self._connect_timeout):
+            reader, writer = await asyncio.open_connection(
+                host,
+                port,
+                ssl=self._ssl_context() if tls else None,
+                server_hostname=host if tls else None,
+                happy_eyeballs_delay=0.25,
+            )
+        return _Conn(key, reader, writer)
+
+    async def _acquire(self, key: tuple[str, str, int], *, fresh: bool) -> _Conn:
+        pool = self._idle.get(key, [])
+        while pool and not fresh:
+            conn = pool.pop()
+            if conn.usable():
+                conn.reused = True
+                return conn
+            await conn.close()
+        return await self._connect(key)
+
+    def _release(self, conn: _Conn, reusable: bool) -> None:
+        pool = self._idle.setdefault(conn.key, [])
+        if reusable and not self._closed and conn.usable() and len(pool) < self._max_idle:
+            conn.reused = False
+            pool.append(conn)
+        else:
+            conn.writer.close()
+
+    @asynccontextmanager
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
+        data: bytes | None = None,
+        timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> AsyncIterator[StreamResponse]:
+        """Send one request and yield the response once its header section has arrived."""
+        if self._closed:
+            raise RuntimeError("the session is closed")
+        async with asyncio.timeout(timeout):
+            resp = await self._send(method.upper(), url, headers or {}, params, data, read_timeout)
+            try:
+                yield resp
+            finally:
+                if not resp.content.at_eof():
+                    resp._conn.writer.close()
+
+    async def _send(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        params: Mapping[str, str] | None,
+        data: bytes | None,
+        read_timeout: float | None,
+    ) -> StreamResponse:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise HTTPError(f"unsupported url: {url}")
+        query = parts.query
+        if params:
+            extra = urlencode(params)
+            query = f"{query}&{extra}" if query else extra
+        path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=~-._")
+        target = path + (f"?{query}" if query else "")
+        full_url = f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{target}"
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        key = (parts.scheme, parts.hostname, port)
+
+        fields: dict[str, str] = {
+            "Host": parts.netloc.rsplit("@", 1)[-1],
+            "Accept": "*/*",
+            "User-Agent": _USER_AGENT,
+        }
+        lowered = {k.lower() for k in headers}
+        if data is not None and "content-type" not in lowered:
+            fields["Content-Type"] = "application/octet-stream"
+        fields.update(headers)
+        body = data or b""
+        if data is not None or method in ("POST", "PUT", "PATCH"):
+            fields["Content-Length"] = str(len(body))
+        head = f"{method} {target} HTTP/1.1\r\n" + "".join(
+            f"{k}: {v}\r\n" for k, v in fields.items()
+        )
+        wire = head.encode("latin-1") + b"\r\n" + body
+        request_closes = "close" in fields.get("Connection", "").lower()
+
+        attempt = 0
+        while True:
+            conn = await self._acquire(key, fresh=attempt > 0)
+            try:
+                return await self._exchange(
+                    conn, method, full_url, wire, request_closes, read_timeout
+                )
+            except (_NoResponseError, ConnectionError, ssl.SSLError) as exc:
+                conn.writer.close()
+                if conn.reused and method in _IDEMPOTENT and attempt == 0:
+                    attempt += 1  # a pooled connection the server had already closed
+                    continue
+                if isinstance(exc, _NoResponseError):
+                    raise HTTPError("connection closed before any response") from exc
+                raise
+            except BaseException:
+                conn.writer.close()
+                raise
+
+    async def _exchange(
+        self,
+        conn: _Conn,
+        method: str,
+        url: str,
+        wire: bytes,
+        request_closes: bool,
+        read_timeout: float | None,
+    ) -> StreamResponse:
+        reader = conn.reader
+        conn.writer.write(wire)
+        await conn.writer.drain()
+        async with asyncio.timeout(read_timeout):
+            while True:
+                status_line = (await _line(reader, first=True)).split(b" ", 2)
+                if len(status_line) < 2 or not status_line[0].startswith(b"HTTP/1."):
+                    raise HTTPError("bad status line")
+                try:
+                    status = int(status_line[1])
+                except ValueError as exc:
+                    raise HTTPError("bad status code") from exc
+                version = status_line[0].decode("latin-1")
+                reason = status_line[2].decode("latin-1") if len(status_line) > 2 else ""
+                pairs: list[tuple[str, str]] = []
+                while line := await _line(reader):
+                    if len(pairs) >= MAX_HEADERS:
+                        raise HTTPError("too many header fields")
+                    name, sep, value = line.partition(b":")
+                    if not sep or not name or name != name.strip():
+                        raise HTTPError("bad header field")
+                    pairs.append((name.decode("latin-1"), value.strip().decode("latin-1")))
+                if 100 <= status < 200 and status != 101:
+                    continue  # interim response
+                break
+        headers = Headers(pairs)
+        tokens = {t.strip().lower() for v in headers.getall("connection") for t in v.split(",")}
+        keep_alive = (
+            not request_closes
+            and "close" not in tokens
+            and (version != "HTTP/1.0" or "keep-alive" in tokens)
+        )
+        mode, length = self._framing(method, status, headers)
+        if mode == "close":
+            keep_alive = False
+
+        def done(reusable: bool) -> None:
+            self._release(conn, reusable and keep_alive)
+
+        body = BodyStream(reader, mode, length, read_timeout, done)
+        return StreamResponse(status, reason, headers, url, body, conn)
+
+    @staticmethod
+    def _framing(method: str, status: int, headers: Headers) -> tuple[str, int]:
+        if method == "HEAD" or status in _BODYLESS_STATUS or status == 101:
+            return "empty", 0
+        te = [v.lower() for v in headers.getall("transfer-encoding")]
+        if te:
+            if "chunked" not in te[-1].split(",")[-1]:
+                raise HTTPError("unsupported transfer coding")
+            return "chunked", 0
+        lengths = {v.strip() for raw in headers.getall("content-length") for v in raw.split(",")}
+        if len(lengths) > 1:
+            raise HTTPError("conflicting content-length")
+        if lengths:
+            value = lengths.pop()
+            if not value.isdigit():
+                raise HTTPError("bad content-length")
+            return ("length", int(value)) if int(value) else ("empty", 0)
+        return "close", 0

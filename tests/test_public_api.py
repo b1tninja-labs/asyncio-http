@@ -17,6 +17,7 @@ import asyncio_http as package
 SURFACE = [
     ("client", "request", "RFC 9110"),
     ("framing", "read_body", "RFC 9112"),
+    ("session", "Session", "RFC 9112"),
 ]
 
 

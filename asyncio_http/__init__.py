@@ -7,13 +7,19 @@ httpcore, h11 and anyio.
 
 from __future__ import annotations
 
-from . import apps, cli, client, framing
+from . import apps, cli, client, framing, session
 from .client import request
-from .framing import read_body
+from .framing import HTTPError, read_body
+from .session import BodyStream, Headers, Session, StreamResponse
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "BodyStream",
+    "HTTPError",
+    "Headers",
+    "Session",
+    "StreamResponse",
     "__version__",
     "apps",
     "cli",
@@ -21,4 +27,5 @@ __all__ = [
     "framing",
     "read_body",
     "request",
+    "session",
 ]

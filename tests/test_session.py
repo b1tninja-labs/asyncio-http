@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+
+import pytest
+
+from asyncio_http import HTTPError, Session
+
+Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+
+
+async def serve(handler: Handler) -> tuple[asyncio.Server, str]:
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+
+async def head(reader: asyncio.StreamReader) -> bytes:
+    return await reader.readuntil(b"\r\n\r\n")
+
+
+class Counting:
+    """A keep-alive server that counts connections and answers ``/n`` with n bytes."""
+
+    def __init__(self) -> None:
+        self.connections = 0
+        self.heads: list[bytes] = []
+
+    async def __call__(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        self.connections += 1
+        try:
+            while True:
+                h = await head(r)
+                self.heads.append(h)
+                n = int(h.split(b" ", 2)[1][1:] or 0) if h.split(b" ", 2)[1][1:].isdigit() else 3
+                clen = [x for x in h.split(b"\r\n") if x.lower().startswith(b"content-length")]
+                if clen:
+                    await r.readexactly(int(clen[0].split(b":")[1]))
+                w.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % n + b"x" * n)
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+
+async def test_connection_is_reused_after_the_body_is_read() -> None:
+    srv = Counting()
+    server, base = await serve(srv)
+    async with server, Session() as s:
+        for _ in range(3):
+            async with s.request("GET", base + "/5") as resp:
+                assert resp.status == 200
+                assert await resp.content.readexactly(5) == b"xxxxx"
+    assert srv.connections == 1
+
+
+async def test_unread_body_closes_the_connection() -> None:
+    srv = Counting()
+    server, base = await serve(srv)
+    async with server, Session() as s:
+        for _ in range(2):
+            async with s.request("GET", base + "/9") as resp:
+                assert await resp.content.read(2) == b"xx"
+    assert srv.connections == 2
+
+
+async def test_params_and_data_reach_the_wire() -> None:
+    srv = Counting()
+    server, base = await serve(srv)
+    async with (
+        server,
+        Session() as s,
+        s.request("POST", base + "/p?a=1", params={"service": "git upload"}, data=b"abcd") as resp,
+    ):
+        assert resp.url.endswith("/p?a=1&service=git+upload")
+        await resp.content.read()
+    h = srv.heads[0].lower()
+    assert b"post /p?a=1&service=git+upload http/1.1" in h
+    assert b"content-length: 4" in h
+    assert b"content-type: application/octet-stream" in h
+
+
+async def test_chunked_body_streams_in_pieces() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        w.write(b"3\r\nabc\r\n")
+        await w.drain()
+        await asyncio.sleep(0.05)
+        w.write(b"2;ext=1\r\nde\r\n0\r\nTrailer: x\r\n\r\n")
+        await w.drain()
+        w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s, s.request("GET", base + "/") as resp:
+        assert await resp.content.readany() == b"abc"
+        assert await resp.content.readexactly(2) == b"de"
+        assert await resp.content.read() == b""
+        assert resp.content.at_eof()
+
+
+async def test_close_delimited_body_and_header_lookup() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nX-A: 1\r\nx-a: 2\r\n\r\nrest")
+        await w.drain()
+        w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s, s.request("GET", base + "/") as resp:
+        assert resp.headers["X-a"] == "1, 2"
+        assert resp.headers.get("missing") is None
+        assert await resp.content.read() == b"rest"
+
+
+async def test_readexactly_past_the_end_raises_incomplete() -> None:
+    srv = Counting()
+    server, base = await serve(srv)
+    async with server, Session() as s, s.request("GET", base + "/2") as resp:
+        with pytest.raises(asyncio.IncompleteReadError):
+            await resp.content.readexactly(5)
+
+
+async def test_truncated_content_length_body_is_an_error() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+        await w.drain()
+        w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s, s.request("GET", base + "/") as resp:
+        with pytest.raises(HTTPError):
+            await resp.content.read()
+
+
+async def test_total_timeout_covers_the_body() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+        await w.drain()
+        await asyncio.sleep(1)
+
+    server, base = await serve(h)
+    async with server, Session() as s:
+        with pytest.raises(TimeoutError):
+            async with s.request("GET", base + "/", timeout=0.2) as resp:
+                await resp.content.read()
+
+
+async def test_read_timeout_is_per_wait() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+        await w.drain()
+        await asyncio.sleep(1)
+
+    server, base = await serve(h)
+    async with server, Session() as s:
+        with pytest.raises(TimeoutError):
+            async with s.request("GET", base + "/", timeout=30, read_timeout=0.2) as resp:
+                await resp.content.read()
+
+
+async def test_stale_pooled_connection_is_retried_for_get() -> None:
+    state = {"n": 0}
+
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        state["n"] += 1
+        await head(r)
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        await w.drain()
+        if state["n"] == 1:
+            w.close()  # closes right after answering, while the client still pools it
+
+    server, base = await serve(h)
+    async with server, Session() as s:
+        for _ in range(2):
+            async with s.request("GET", base + "/") as resp:
+                assert await resp.content.read() == b"ok"
+    assert state["n"] == 2
+
+
+async def test_interim_response_is_skipped_and_head_has_no_body() -> None:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+        await w.drain()
+        w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s, s.request("HEAD", base + "/") as resp:
+        assert resp.status == 200
+        assert await resp.content.read() == b""
+
+
+async def test_closed_session_refuses_requests() -> None:
+    s = Session()
+    await s.close()
+    with pytest.raises(RuntimeError):
+        async with s.request("GET", "http://127.0.0.1:1/"):
+            pass
