@@ -5,7 +5,7 @@
      the badges stay commented out until the tag exists.
 -->
 
-**Pre-alpha, unreleased.** `client.request` (one buffered request per connection, redirects, one
+**Pre-alpha, 0.1.0.** `client.request` (one buffered request per connection, redirects, one
 deadline) and `Session` (connection reuse, streamed response bodies, timeouts) work and have
 tests. The `asyncio-http` command is still a stub that exits 2. No obligation is complete yet:
 read [ROADMAP.md](ROADMAP.md) for what is missing before depending on any of it.
@@ -137,7 +137,7 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 ## Install
 
 ```bash
-git clone https://github.com/b1tninja/asyncio-http.git
+git clone https://github.com/b1tninja-labs/asyncio-http.git
 cd asyncio-http
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\\Scripts\\Activate.ps1

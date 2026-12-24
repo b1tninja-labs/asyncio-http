@@ -36,6 +36,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
+  "aiohttp",  # one test compares our surface with its
   "pytest",
   "pytest-asyncio",
   "pytest-cov",
@@ -48,10 +49,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/b1tninja/asyncio-http"
-Repository = "https://github.com/b1tninja/asyncio-http"
-Issues = "https://github.com/b1tninja/asyncio-http/issues"
-Changelog = "https://github.com/b1tninja/asyncio-http/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/b1tninja-labs/asyncio-http"
+Repository = "https://github.com/b1tninja-labs/asyncio-http"
+Issues = "https://github.com/b1tninja-labs/asyncio-http/issues"
+Changelog = "https://github.com/b1tninja-labs/asyncio-http/blob/main/CHANGELOG.md"
 
 [project.scripts]
 asyncio-http = "asyncio_http.cli:main"

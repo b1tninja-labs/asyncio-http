@@ -4,10 +4,13 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-23
+
 Gaps are listed per row in [ROADMAP.md](ROADMAP.md).
 
 ### Added
 
+- The `asyncio-http get` command.
 - `client.request`: one buffered HTTP/1.1 request over http or https, following redirects, within
   one deadline.
 - `Session`: keep-alive connection pool, response bodies read as they arrive, total and per-wait

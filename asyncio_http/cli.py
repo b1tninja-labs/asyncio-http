@@ -7,33 +7,50 @@ gets the same typing and testing discipline as the rest of the package.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
+
+from .client import request
+from .framing import ClientError
 
 USAGE = """\
 Examples:
   asyncio-http get https://example.org/ -- print the status line, the fields and the body"""
 
 
-def build_parser():
-    return argparse.ArgumentParser(
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
         prog="asyncio-http",
-        description="HTTP/1.1 client on asyncio: request framing, content-length and chunked bodies, redirects and timeouts, with no third-party dependencies",
+        description="HTTP/1.1 client on asyncio, with no third-party dependencies",
         epilog=USAGE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    commands = parser.add_subparsers(dest="command", required=True)
+    get = commands.add_parser("get", help="fetch a URL, following redirects")
+    get.add_argument("url")
+    get.add_argument("--timeout", type=float, default=30.0, help="seconds for the whole request")
+    return parser
 
 
-def main(argv=None):
-    """Parse arguments, then refuse to pretend the protocol works.
+def _printable(text: str) -> str:
+    """Server-chosen text, with anything that could drive the terminal escaped."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
-    Exiting non-zero is the correct behaviour for a shell. A CLI that printed a friendly
-    banner and exited 0 would be indistinguishable from one that actually did something.
-    """
-    parser = build_parser()
-    parser.parse_args(argv)
-    parser.print_usage(sys.stderr)
-    print("asyncio-http: no protocol behaviour is implemented yet; see ROADMAP.md", file=sys.stderr)
-    return 2
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the status line and fields to stderr and the body to stdout; exit 1 on an error status."""
+    args = build_parser().parse_args(argv)
+    try:
+        response = asyncio.run(request("GET", args.url, timeout=args.timeout))
+    except (ClientError, OSError, ValueError) as exc:
+        print(f"asyncio-http: {_printable(str(exc) or type(exc).__name__)}", file=sys.stderr)
+        return 2
+    print(f"{response.status} {_printable(response.reason)}", file=sys.stderr)
+    for name, value in response.headers:
+        print(f"{_printable(name)}: {_printable(value)}", file=sys.stderr)
+    sys.stdout.buffer.write(response.body)
+    sys.stdout.flush()
+    return 1 if response.status >= 400 else 0
 
 
 if __name__ == "__main__":
