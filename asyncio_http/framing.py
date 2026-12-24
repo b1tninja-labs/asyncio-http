@@ -6,6 +6,9 @@ Message framing for the client: lines, and the three ways a body is delimited.
 from __future__ import annotations
 
 import asyncio
+import re
+from collections.abc import Iterable
+from urllib.parse import quote
 
 __all__ = [
     "MAX_HEADERS",
@@ -13,6 +16,12 @@ __all__ = [
     "ClientError",
     "ClientResponseError",
     "HTTPError",
+    "ServerDisconnectedError",
+    "check_field",
+    "content_length",
+    "is_chunked",
+    "parse_chunk_size",
+    "quote_target",
     "read_body",
     "read_line",
 ]
@@ -29,6 +38,10 @@ class HTTPError(ClientError):
     """A malformed or unacceptable response."""
 
 
+class ServerDisconnectedError(HTTPError):
+    """The connection ended before a single byte of the response (aiohttp's name for it)."""
+
+
 class ClientResponseError(HTTPError):
     """A response whose status the caller refused, raised by ``raise_for_status``."""
 
@@ -37,6 +50,49 @@ class ClientResponseError(HTTPError):
         self.status = status
         self.message = message
         self.url = url
+
+
+_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")  # RFC 9110 5.6.2
+
+
+def check_field(name: str, value: str) -> None:
+    """Refuse an outgoing field that could change the message's framing (RFC 9110 5.5)."""
+    if not _TOKEN.fullmatch(name):
+        raise ValueError(f"invalid header or method name: {name!r}")
+    if any(c in value for c in "\r\n\0"):
+        raise ValueError(f"CR, LF or NUL in the value of {name!r}")
+
+
+def quote_target(path: str, query: str) -> str:
+    """The origin-form request target, with spaces and control characters percent-encoded."""
+    target = quote(path or "/", safe="/%:@!$&'()*+,;=~-._")
+    return target + (f"?{quote(query, safe='/%:@!$&()*+,;=?~-._[]' + chr(39))}" if query else "")
+
+
+def parse_chunk_size(line: bytes) -> int:
+    """``chunk-size = 1*HEXDIG`` (RFC 9112 7.1): no sign, no ``0x``."""
+    size = line.split(b";")[0].strip(b" \t")
+    if not re.fullmatch(rb"[0-9A-Fa-f]+", size):
+        raise HTTPError("bad chunk size")
+    return int(size, 16)
+
+
+def is_chunked(codings: list[str]) -> bool:
+    """Whether the final transfer coding is exactly ``chunked``."""
+    return codings[-1].split(",")[-1].strip().lower() == "chunked"
+
+
+def content_length(values: Iterable[str]) -> int | None:
+    """The one Content-Length the fields agree on, or ``None`` when there is none."""
+    lengths = {v.strip() for raw in values for v in raw.split(",")}
+    if not lengths:
+        return None
+    if len(lengths) > 1:
+        raise HTTPError("conflicting content-length")
+    value = lengths.pop()
+    if not re.fullmatch(r"[0-9]+", value):
+        raise HTTPError("bad content-length")
+    return int(value)
 
 
 async def read_line(reader: asyncio.StreamReader) -> bytes:
@@ -48,23 +104,20 @@ async def read_line(reader: asyncio.StreamReader) -> bytes:
         raise HTTPError("connection closed mid-message") from exc
     if len(line) > MAX_LINE:
         raise HTTPError("line too long")
+    if any(c in line[:-2] for c in (b"\r", b"\n", b"\0")):
+        raise HTTPError("bare CR, LF or NUL in a line")
     return line[:-2]
 
 
 async def read_body(reader: asyncio.StreamReader, headers: list[tuple[str, str]]) -> bytes:
     """Read one message body as framed by RFC 9112: chunked, Content-Length, or until close."""
     te = [v.lower() for k, v in headers if k.lower() == "transfer-encoding"]
-    cl = {v.strip() for k, v in headers if k.lower() == "content-length"}
     if te:
-        if "chunked" not in te[-1].split(",")[-1]:
+        if not is_chunked(te):
             raise HTTPError("unsupported transfer coding")
         out = bytearray()
         while True:
-            size_line = (await read_line(reader)).split(b";")[0].strip()
-            try:
-                size = int(size_line, 16)
-            except ValueError as exc:
-                raise HTTPError("bad chunk size") from exc
+            size = parse_chunk_size(await read_line(reader))
             if size == 0:
                 while await read_line(reader):  # trailer section
                     pass
@@ -75,14 +128,10 @@ async def read_body(reader: asyncio.StreamReader, headers: list[tuple[str, str]]
                 raise HTTPError("truncated chunk") from exc
             if await read_line(reader):
                 raise HTTPError("chunk not followed by CRLF")
-    if len(cl) > 1:
-        raise HTTPError("conflicting content-length")
-    if cl:
-        value = cl.pop()
-        if not value.isdigit():
-            raise HTTPError("bad content-length")
+    length = content_length(v for k, v in headers if k.lower() == "content-length")
+    if length is not None:
         try:
-            return await reader.readexactly(int(value))
+            return await reader.readexactly(length)
         except asyncio.IncompleteReadError as exc:
             raise HTTPError("truncated body") from exc
     return await reader.read()  # delimited by close

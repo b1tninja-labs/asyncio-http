@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from . import apps, cli, client, framing, session
 from .client import request
-from .framing import ClientError, ClientResponseError, HTTPError, read_body
+from .framing import ClientError, ClientResponseError, HTTPError, ServerDisconnectedError, read_body
 from .session import BodyStream, ClientTimeout, Headers, Session, StreamResponse
 
 __version__ = "0.1.0"
@@ -21,6 +21,7 @@ __all__ = [
     "ClientTimeout",
     "HTTPError",
     "Headers",
+    "ServerDisconnectedError",
     "Session",
     "StreamResponse",
     "__version__",

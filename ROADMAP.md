@@ -22,8 +22,14 @@ drift apart within one release, and the document becomes useless exactly when it
 
 | Obligation | Spec | Status | Where | Milestone |
 |---|---|---|---|---|
-| `client.request()` | RFC 9110 | `[ ]` | `tests/test_obligations.py::test_request` (to be written) | M1 |
-| `framing.read_body()` | RFC 9112 | `[ ]` | `tests/test_obligations.py::test_read_body` (to be written) | M1 |
+| `client.request()` | RFC 9110 | `[part]` | `tests/test_client.py::test_redirect_post_becomes_get`, `tests/test_client.py::test_timeout`; missing: tests for the other redirect statuses and the redirect limit | M1 |
+| `framing.read_body()` | RFC 9112 section 6.3 | `[part]` | `tests/test_client.py::test_chunked_and_trailer`, `tests/test_client.py::test_truncated_body_is_an_error`, `tests/test_client.py::test_conflicting_content_length_is_an_error`; missing: Transfer-Encoding with Content-Length is not refused, a non-chunked final coding is refused instead of read to close | M1 |
+| `session.reuse`: keep a connection after its body is read, close it otherwise | RFC 9112 section 9.3 | `[part]` | `tests/test_session.py::test_connection_is_reused_after_the_body_is_read`, `tests/test_session.py::test_unread_body_closes_the_connection`; missing: tests for `Connection: close`, HTTP/1.0 and the idle limit | M2 |
+| `session.retry`: resend an idempotent request once when a reused connection is dead | RFC 9110 section 9.2.2 | `[part]` | `tests/test_session.py::test_stale_pooled_connection_is_retried_for_get`; missing: a test that a non-idempotent method is not resent | M2 |
+| `session.stream`: response body delivered in pieces (chunked, or until close), truncation refused | RFC 9112 section 6.3 | `[part]` | `tests/test_session.py::test_chunked_body_streams_in_pieces`, `tests/test_session.py::test_close_delimited_body_and_header_lookup`, `tests/test_session.py::test_truncated_content_length_body_is_an_error`; missing: a test that trailers are consumed, the framing gaps of the `framing.read_body()` row, streamed request bodies | M3 |
+| `session.interim`: skip a 100 response, give HEAD no body | RFC 9110 section 15.2; RFC 9112 section 6.3 | `[ok]` | `tests/test_session.py::test_interim_response_is_skipped_and_head_has_no_body` | M1 |
+| `session.deadline`: a total bound that covers the body, and a bound on each wait | convention | `[ok]` | `tests/test_session.py::test_total_timeout_covers_the_body`, `tests/test_session.py::test_read_timeout_is_per_wait` | M1 |
+| `session.compat`: the aiohttp-shaped subset listed in README.md | convention | `[part]` | `tests/test_session.py::test_the_same_snippet_runs_on_aiohttp_and_asyncio_http` (skipped unless aiohttp is installed, which the dev extras do not do), `tests/test_session.py::test_json_param_and_client_timeout`; missing: a test of `sock_connect`, no test of the request `Content-Type` for `json` | - |
 
 ## 2. Milestones
 
@@ -51,7 +57,8 @@ the code existing. Coverage in `pyproject.toml` ratchets in the same commit.
 
 ## 5. Open questions
 
-- does the core keep one connection per request, or own a pool from the first release
+- `client.request` keeps one connection per request and `Session` owns a pool: should the first
+  release merge the two, and their two copies of the framing code
 - is a cookie jar an extra of this package or a sibling
 
 ## 6. Publication checklist

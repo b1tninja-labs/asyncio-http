@@ -9,6 +9,7 @@ back to the pool only when its body was read to the end and neither side asked t
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json as jsonlib
 import ssl
@@ -17,9 +18,20 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
-from .framing import MAX_HEADERS, MAX_LINE, ClientResponseError, HTTPError
+from .framing import (
+    MAX_HEADERS,
+    MAX_LINE,
+    ClientResponseError,
+    HTTPError,
+    ServerDisconnectedError,
+    check_field,
+    content_length,
+    is_chunked,
+    parse_chunk_size,
+    quote_target,
+)
 
 __all__ = ["BodyStream", "ClientTimeout", "Headers", "Session", "StreamResponse"]
 
@@ -27,6 +39,12 @@ _IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"})
 _BODYLESS_STATUS = frozenset({204, 304})
 _STEP = 64 * 1024
 _USER_AGENT = "asyncio-http/0.1"
+_MAX_IDLE_SECONDS = 15.0
+
+
+def _buffered(reader: asyncio.StreamReader) -> bytes:
+    # StreamReader has no public way to ask what it already holds, and pooling must know.
+    return bytes(getattr(reader, "_buffer", b""))
 
 
 class Headers(Mapping[str, str]):
@@ -78,9 +96,11 @@ class _Conn:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     reused: bool = False
+    idle_since: float = 0.0
 
     def usable(self) -> bool:
-        return not (self.reader.at_eof() or self.writer.is_closing())
+        # Bytes nobody asked for must never be read as the next response (RFC 9112 6.3).
+        return not (self.reader.at_eof() or self.writer.is_closing() or _buffered(self.reader))
 
     async def close(self) -> None:
         self.writer.close()
@@ -103,6 +123,8 @@ async def _line(reader: asyncio.StreamReader, *, first: bool = False) -> bytes:
         raise HTTPError("connection closed mid-message") from exc
     if len(line) > MAX_LINE:
         raise HTTPError("line too long")
+    if any(c in line[:-2] for c in (b"\r", b"\n", b"\0")):
+        raise HTTPError("bare CR, LF or NUL in a line")
     return line[:-2]
 
 
@@ -160,11 +182,7 @@ class BodyStream:
             return data
         # chunked
         if self._chunk_left == 0:
-            size_line = (await _line(reader)).split(b";")[0].strip()
-            try:
-                size = int(size_line, 16)
-            except ValueError as exc:
-                raise HTTPError("bad chunk size") from exc
+            size = parse_chunk_size(await _line(reader))
             if size == 0:
                 while await _line(reader):  # trailer section
                     pass
@@ -175,9 +193,22 @@ class BodyStream:
         if not data:
             raise HTTPError("truncated chunk")
         self._chunk_left -= len(data)
-        if self._chunk_left == 0 and await _line(reader):
-            raise HTTPError("chunk not followed by CRLF")
+        if self._chunk_left == 0:
+            if await _line(reader):
+                raise HTTPError("chunk not followed by CRLF")
+            # A caller that reads exactly its data never asks for the last chunk; take it if it is here.
+            if _buffered(reader).startswith(b"0\r\n\r\n"):
+                await reader.readexactly(5)
+                self._finish(True)
         return data
+
+    async def _settle(self) -> None:
+        """Consume a last chunk still in flight, so that the connection can be pooled."""
+        if self._eof or self._mode != "chunked" or self._chunk_left:
+            return
+        with contextlib.suppress(TimeoutError, HTTPError, OSError):
+            async with asyncio.timeout(0.1):
+                await self._piece(1)
 
     async def readany(self) -> bytes:
         """Whatever the next read yields, up to 64 KiB; ``b""`` at the end of the body."""
@@ -306,10 +337,10 @@ class Session:
             self._ssl = ssl.create_default_context()
         return self._ssl
 
-    async def _connect(self, key: tuple[str, str, int]) -> _Conn:
+    async def _connect(self, key: tuple[str, str, int], timeout: float | None) -> _Conn:
         scheme, host, port = key
         tls = scheme == "https"
-        async with asyncio.timeout(self._connect_timeout):
+        async with asyncio.timeout(self._connect_timeout if timeout is None else timeout):
             reader, writer = await asyncio.open_connection(
                 host,
                 port,
@@ -319,20 +350,27 @@ class Session:
             )
         return _Conn(key, reader, writer)
 
-    async def _acquire(self, key: tuple[str, str, int], *, fresh: bool) -> _Conn:
+    async def _acquire(
+        self, key: tuple[str, str, int], *, fresh: bool, connect_timeout: float | None
+    ) -> _Conn:
         pool = self._idle.get(key, [])
+        if pool and not fresh:
+            # Let the loop deliver a close that arrived while the caller was busy.
+            await asyncio.sleep(0.001)
         while pool and not fresh:
             conn = pool.pop()
-            if conn.usable():
+            age = asyncio.get_running_loop().time() - conn.idle_since
+            if age < _MAX_IDLE_SECONDS and conn.usable():
                 conn.reused = True
                 return conn
             await conn.close()
-        return await self._connect(key)
+        return await self._connect(key, connect_timeout)
 
     def _release(self, conn: _Conn, reusable: bool) -> None:
         pool = self._idle.setdefault(conn.key, [])
         if reusable and not self._closed and conn.usable() and len(pool) < self._max_idle:
             conn.reused = False
+            conn.idle_since = asyncio.get_running_loop().time()
             pool.append(conn)
         else:
             conn.writer.close()
@@ -366,13 +404,18 @@ class Session:
                 headers["Content-Type"] = "application/json"
         elif isinstance(data, str):
             data = data.encode()
+        connect_timeout = None
         if isinstance(timeout, ClientTimeout):
+            connect_timeout = timeout.sock_connect
             read_timeout = timeout.sock_read if read_timeout is None else read_timeout
             timeout = timeout.total
         async with asyncio.timeout(timeout):
-            resp = await self._send(method.upper(), url, headers, params, data, read_timeout)
+            resp = await self._send(
+                method.upper(), url, headers, params, data, read_timeout, connect_timeout
+            )
             try:
                 yield resp
+                await resp.content._settle()
             finally:
                 resp.release()
 
@@ -405,16 +448,17 @@ class Session:
         params: Mapping[str, str] | None,
         data: bytes | None,
         read_timeout: float | None,
+        connect_timeout: float | None,
     ) -> StreamResponse:
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise HTTPError(f"unsupported url: {url}")
+            shown = url.replace(parts.netloc, parts.netloc.rsplit("@", 1)[-1])
+            raise HTTPError(f"unsupported url: {shown}")
         query = parts.query
         if params:
             extra = urlencode(params)
             query = f"{query}&{extra}" if query else extra
-        path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=~-._")
-        target = path + (f"?{query}" if query else "")
+        target = quote_target(parts.path, query)
         full_url = f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{target}"
         port = parts.port or (443 if parts.scheme == "https" else 80)
         key = (parts.scheme, parts.hostname, port)
@@ -425,21 +469,33 @@ class Session:
             "User-Agent": _USER_AGENT,
         }
         lowered = {k.lower() for k in headers}
+        if "transfer-encoding" in lowered:
+            raise ValueError("Transfer-Encoding is not supported on requests")
+        if parts.username is not None and "authorization" not in lowered:
+            pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+            fields["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode("ascii")
         if data is not None and "content-type" not in lowered:
             fields["Content-Type"] = "application/octet-stream"
-        fields.update(headers)
+        # Field names are case-insensitive: a caller's field replaces the default however it is spelled.
+        fields = {k: v for k, v in fields.items() if k.lower() not in lowered}
+        fields.update((k, v) for k, v in headers.items() if k.lower() != "content-length")
         body = data or b""
         if data is not None or method in ("POST", "PUT", "PATCH"):
             fields["Content-Length"] = str(len(body))
+        check_field(method, "")
+        for name, value in fields.items():
+            check_field(name, value)
         head = f"{method} {target} HTTP/1.1\r\n" + "".join(
             f"{k}: {v}\r\n" for k, v in fields.items()
         )
         wire = head.encode("latin-1") + b"\r\n" + body
-        request_closes = "close" in fields.get("Connection", "").lower()
+        request_closes = any(
+            k.lower() == "connection" and "close" in v.lower() for k, v in fields.items()
+        )
 
         attempt = 0
         while True:
-            conn = await self._acquire(key, fresh=attempt > 0)
+            conn = await self._acquire(key, fresh=attempt > 0, connect_timeout=connect_timeout)
             try:
                 return await self._exchange(
                     conn, method, full_url, wire, request_closes, read_timeout
@@ -450,7 +506,7 @@ class Session:
                     attempt += 1  # a pooled connection the server had already closed
                     continue
                 if isinstance(exc, _NoResponseError):
-                    raise HTTPError("connection closed before any response") from exc
+                    raise ServerDisconnectedError("connection closed before any response") from exc
                 raise
             except BaseException:
                 conn.writer.close()
@@ -498,7 +554,12 @@ class Session:
             and (version != "HTTP/1.0" or "keep-alive" in tokens)
         )
         mode, length = self._framing(method, status, headers)
-        if mode == "close":
+        # RFC 9112 6.3: both framing fields is an error; 101 leaves HTTP.
+        if (
+            mode == "close"
+            or status == 101
+            or ("transfer-encoding" in headers and "content-length" in headers)
+        ):
             keep_alive = False
 
         def done(reusable: bool) -> None:
@@ -513,15 +574,10 @@ class Session:
             return "empty", 0
         te = [v.lower() for v in headers.getall("transfer-encoding")]
         if te:
-            if "chunked" not in te[-1].split(",")[-1]:
+            if not is_chunked(te):
                 raise HTTPError("unsupported transfer coding")
             return "chunked", 0
-        lengths = {v.strip() for raw in headers.getall("content-length") for v in raw.split(",")}
-        if len(lengths) > 1:
-            raise HTTPError("conflicting content-length")
-        if lengths:
-            value = lengths.pop()
-            if not value.isdigit():
-                raise HTTPError("bad content-length")
-            return ("length", int(value)) if int(value) else ("empty", 0)
-        return "close", 0
+        length = content_length(headers.getall("content-length"))
+        if length is None:
+            return "close", 0
+        return ("length", length) if length else ("empty", 0)

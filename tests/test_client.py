@@ -104,3 +104,27 @@ async def test_timeout() -> None:
     async with server:
         with pytest.raises(TimeoutError):
             await request("GET", base, timeout=0.2)
+
+
+async def test_redirect_to_another_origin_drops_credentials() -> None:
+    seen: list[bytes] = []
+
+    async def other(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        seen.append(await drain_head(r))
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        await w.drain()
+        w.close()
+
+    target, target_base = await serve(other)
+
+    async def first(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await drain_head(r)
+        w.write(f"HTTP/1.1 302 Found\r\nLocation: {target_base}/b\r\n".encode())
+        w.write(b"Content-Length: 0\r\n\r\n")
+        await w.drain()
+        w.close()
+
+    server, base = await serve(first)
+    async with target, server:
+        await request("GET", base + "/a", headers={"Authorization": "Bearer s"})
+    assert b"authorization" not in seen[0].lower()

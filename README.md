@@ -5,14 +5,79 @@
      the badges stay commented out until the tag exists.
 -->
 
-**Pre-alpha shell.** The package surface, the obligation matrix and the CI gates exist.
-No protocol behaviour is implemented: every public function raises `NotImplementedError`,
-and the test suite records that rather than hiding it. Read
-[ROADMAP.md](ROADMAP.md) before depending on any of it.
+**Pre-alpha, unreleased.** `client.request` (one buffered request per connection, redirects, one
+deadline) and `Session` (connection reuse, streamed response bodies, timeouts) work and have
+tests. The `asyncio-http` command is still a stub that exits 2. No obligation is complete yet:
+read [ROADMAP.md](ROADMAP.md) for what is missing before depending on any of it.
 
 asyncio-http -- HTTP/1.1 client on asyncio, standard library only
 
 Python's standard library has an HTTP/1.1 client (http.client) that blocks, and every asyncio answer is a framework: aiohttp brings its own server, multidict and yarl, and httpx brings httpcore, h11 and anyio. A program that only needs to fetch a URL from inside a running event loop, or that is itself a protocol library and wants no transitive dependencies, has no small answer. asyncio-http is that answer: the message framing of RFC 9112 over asyncio streams, with the semantics of RFC 9110, and nothing else installed with it.
+
+## Use
+
+```python
+import asyncio
+
+from asyncio_http import ClientTimeout, Session
+
+
+async def download(url: str, path: str) -> None:
+    async with Session() as session:
+        async with session.get(url, timeout=ClientTimeout(sock_read=30)) as response:
+            response.raise_for_status()
+            with open(path, "wb") as out:
+                while chunk := await response.content.read(65536):
+                    out.write(chunk)
+
+
+asyncio.run(download("https://example.org/", "page.html"))
+```
+
+For a single buffered request that follows redirects, use
+`await asyncio_http.request("GET", url)`, which returns `status`, `reason`, `headers` and `body`.
+
+### Coming from aiohttp
+
+`Session` has a subset of aiohttp's client surface that is drop-in for common patterns. It is not
+a replacement for the whole library.
+
+Present:
+
+- `async with session.request(method, url)`, and `get`, `head`, `post`, `put`, `patch`, `delete`, `options`
+- the `headers`, `params`, `data` (`bytes` or `str`), `json` and `timeout` arguments
+- `status`, `reason`, `ok`, `url`, `headers` on the response, with `read()`, `text()`, `json()`,
+  `raise_for_status()`, `release()` and `close()`
+- `response.content.read()`, `readany()`, `readexactly()` and `at_eof()`
+- `ClientTimeout(total=..., sock_read=...)`, `ClientError` and `ClientResponseError`
+
+Absent:
+
+- redirect following and response decompression in `Session` (`client.request` follows redirects;
+  neither decompresses)
+- proxies, cookies, authentication helpers, websockets and any server
+- `content.iter_chunked()` and async iteration over the body: loop on `content.read(n)`
+- `await session.get(url)` without `async with`
+- form encoding of a `dict` passed as `data`, and streamed request bodies
+- other keyword arguments, such as `allow_redirects`: they raise `TypeError`
+
+Differences that can bite code moved across:
+
+- The body is not cached. After one `read()`, `text()` or `json()`, a second call returns nothing
+  more, so keep the result of the first.
+- Network failures arrive as `OSError` subclasses (`ConnectionRefusedError`, `ssl.SSLError`) and
+  timeouts as `TimeoutError`. `except ClientError` does not catch them.
+- `url` is a `str`, `headers` is a case-insensitive mapping with `getall()`, and `json()` parses the
+  body whatever its `Content-Type`.
+- A `str` passed as `data` is sent as `application/octet-stream` unless you set `Content-Type`.
+- No timeout applies unless you give one. `timeout` (or `total`) covers the whole `async with`
+  block, including your own processing inside it.
+- A header name or value that could change the message's framing raises `ValueError`, as does a
+  `Transfer-Encoding` request header. `Content-Length` is always computed.
+
+A connection is reused only after its body was read to the end. If a reused connection turns out
+to be dead, an idempotent request is sent again once on a new one (RFC 9110 section 9.2.2).
+Connections idle for 15 seconds, or holding bytes nobody asked for, are not reused.
 
 ## The gap, with a date
 
@@ -26,10 +91,12 @@ which is why the table below carries dates instead of adjectives.
 | aiohttp | 3.14.5 | 2026-10-11 | client and server framework; C extensions and several dependencies |
 | h11 | 0.16.0 | 2025-04-24 | a sans-IO HTTP/1.1 parser, not a client: no sockets, redirects or timeouts |
 
-What this project intends to add:
+What this project aims at:
 
 - an asyncio HTTP/1.1 client with no third-party dependency
-- strict framing: conflicting Content-Length and ambiguous Transfer-Encoding refused, not guessed
+- strict framing: conflicting Content-Length and ambiguous Transfer-Encoding refused, not guessed.
+  Conflicting Content-Length is refused today; a response carrying both Transfer-Encoding and
+  Content-Length is read as chunked and its connection is not reused, but it is not refused
 - one overall deadline per request, redirects included
 
 ## Specification spine
@@ -56,13 +123,15 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | Module | Responsibility |
 |---|---|
 | `client` | request, redirects, deadline (RFC 9110) |
-| `framing` | status line, header fields, content-length and chunked bodies (RFC 9112) |
+| `framing` | line reading, buffered content-length and chunked bodies, exception types (RFC 9112) |
+| `session` | connection reuse and streamed response bodies (RFC 9112), with its own incremental framing |
 
 ## What it does not do
 
 - a server, a router or a web framework
 - HTTP/2 and HTTP/3: those are separate layers (h3tunnel, aioquic)
 - a cookie jar, proxies or authentication schemes in the core; they are extras or later rows
+- websockets
 
 
 ## Install

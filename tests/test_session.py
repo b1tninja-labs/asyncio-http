@@ -270,3 +270,117 @@ async def test_json_param_and_client_timeout() -> None:
         assert resp.ok
         assert resp.headers["content-type"].startswith("application/json")
         await resp.read()
+
+
+async def _raw(payload: bytes) -> tuple[asyncio.Server, str]:
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                await head(r)
+                w.write(payload)
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+    return await serve(h)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\nabc",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: \xb2\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX: a\nContent-Length: 9\r\n\r\n",
+    ],
+)
+async def test_malformed_framing_is_an_error(payload: bytes) -> None:
+    server, base = await _raw(payload)
+    async with server, Session() as s:
+        with pytest.raises(HTTPError):
+            async with s.get(base + "/", timeout=5) as resp:
+                await resp.read()
+
+
+async def test_unrequested_bytes_are_never_the_next_response() -> None:
+    first = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    server, base = await _raw(first + b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON")
+    async with server, Session() as s:
+        for _ in range(2):
+            async with s.get(base + "/") as resp:
+                assert await resp.read() == b"ok"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"headers": {"Authorization": "Bearer abc\n"}},
+        {"headers": {"X": "a\r\n\r\nGET /smuggled HTTP/1.1"}},
+        {"headers": {"Bad Name": "x"}},
+        {"headers": {"Transfer-Encoding": "chunked"}},
+    ],
+)
+async def test_injection_is_refused(kwargs: dict[str, dict[str, str]]) -> None:
+    async with Session() as s:
+        with pytest.raises(ValueError, match=r"CR, LF|invalid header|Transfer-Encoding"):
+            async with s.get("http://127.0.0.1:9/", **kwargs):
+                pass
+
+
+async def test_url_userinfo_query_and_caller_fields() -> None:
+    srv = Counting()
+    server, base = await serve(srv)
+    url = base.replace("//", "//us%40r:pw@") + "/p?a=1 HTTP/1.1x"
+    fields = {"content-length": "0", "host": "h"}
+    async with server, Session() as s, s.post(url, data=b"abc", headers=fields) as resp:
+        assert "pw" not in resp.url
+        await resp.read()
+    lines = srv.heads[0].lower().split(b"\r\n")
+    assert lines[0] == b"post /p?a=1%20http/1.1x http/1.1"
+    assert b"authorization: basic dxnaqhi6chc=" not in lines
+    assert any(x.startswith(b"authorization: basic ") for x in lines)
+    assert [x for x in lines if x.startswith(b"content-length")] == [b"content-length: 3"]
+    assert [x for x in lines if x.startswith(b"host")] == [b"host: h"]
+
+
+async def test_chunked_reader_that_stops_at_its_data_keeps_the_connection() -> None:
+    connections = []
+
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        connections.append(1)
+        try:
+            while True:
+                await head(r)
+                w.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+                await w.drain()
+                await asyncio.sleep(0.02)  # the last chunk arrives separately
+                w.write(b"0\r\n\r\n")
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s:
+        for _ in range(3):
+            async with s.get(base + "/") as resp:
+                assert await resp.content.readexactly(3) == b"abc"
+    assert len(connections) == 1
+
+
+async def test_disconnect_before_a_response_has_its_own_error() -> None:
+    from asyncio_http import ServerDisconnectedError
+
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        await head(r)
+        w.close()
+
+    server, base = await serve(h)
+    async with server, Session() as s:
+        with pytest.raises(ServerDisconnectedError):
+            async with s.post(base + "/", data=b"x"):
+                pass

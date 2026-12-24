@@ -11,7 +11,14 @@ import ssl
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
-from .framing import MAX_HEADERS, HTTPError, read_body, read_line
+from .framing import (
+    MAX_HEADERS,
+    HTTPError,
+    check_field,
+    quote_target,
+    read_body,
+    read_line,
+)
 
 __all__ = ["HTTPError", "Response", "request"]
 
@@ -46,11 +53,14 @@ async def _once(
         parts.hostname, port, ssl=ctx, server_hostname=parts.hostname if tls else None
     )
     try:
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        target = quote_target(parts.path, parts.query)
         host = parts.netloc.rsplit("@", 1)[-1]
         fields = {"Host": host, "Connection": "close", **headers}
         if body or method in ("POST", "PUT", "PATCH"):
             fields["Content-Length"] = str(len(body))
+        check_field(method, "")
+        for field, content in fields.items():
+            check_field(field, content)
         head = f"{method} {target} HTTP/1.1\r\n" + "".join(
             f"{k}: {v}\r\n" for k, v in fields.items()
         )
@@ -99,11 +109,17 @@ async def request(
 
     async def run() -> Response:
         m, u, b = method.upper(), url, body
+        sent = dict(headers or {})
         for _ in range(max_redirects + 1):
-            resp = await _once(m, u, headers or {}, b, ssl_context)
+            resp = await _once(m, u, sent, b, ssl_context)
             location = resp.header("location")
             if resp.status in (301, 302, 303, 307, 308) and location:
-                u = urljoin(u, location)
+                previous, u = urlsplit(u), urljoin(u, location)
+                after = urlsplit(u)
+                if (previous.scheme, previous.netloc) != (after.scheme, after.netloc):
+                    # Credentials belong to the origin they were given for.
+                    secret = ("authorization", "cookie", "proxy-authorization")
+                    sent = {k: v for k, v in sent.items() if k.lower() not in secret}
                 if resp.status == 303 or (resp.status in (301, 302) and m == "POST"):
                     m, b = ("GET" if m != "HEAD" else "HEAD"), b""
                 continue

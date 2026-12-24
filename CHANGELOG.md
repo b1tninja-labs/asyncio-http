@@ -4,8 +4,22 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
-Nothing yet. This repository is a shell: the public surface exists as typed stubs that raise
-`NotImplementedError`, and [ROADMAP.md](ROADMAP.md) lists what has to happen first.
+Gaps are listed per row in [ROADMAP.md](ROADMAP.md).
+
+### Added
+
+- `client.request`: one buffered HTTP/1.1 request over http or https, following redirects, within
+  one deadline.
+- `Session`: keep-alive connection pool, response bodies read as they arrive, total and per-wait
+  timeouts, and one resend of an idempotent request when a reused connection is dead.
+- A subset of aiohttp's client surface on `Session`, drop-in for common patterns: the method
+  shortcuts, `params`, `data` and `json`, `text()`, `json()`, `raise_for_status()`, `release()`,
+  `ClientTimeout`, `ClientError` and `ClientResponseError`. `Session` does not follow redirects or
+  decompress; there are no proxies, cookies, websockets or server.
+- Basic authentication from URL userinfo, and `ServerDisconnectedError`.
+- Hardening: strict chunk sizes, lengths and transfer codings; outgoing fields that could change
+  framing are refused; a connection with unrequested bytes is not reused; `client.request` drops
+  credential headers when a redirect leaves the origin.
 
 ## 0.0.0 - 2026-11-05
 
