@@ -7,7 +7,7 @@
 
 **Pre-alpha, 0.1.0.** `client.request` (one buffered request per connection, redirects, one
 deadline) and `Session` (connection reuse, streamed response bodies, timeouts) work and have
-tests. The `asyncio-http` command is still a stub that exits 2. No obligation is complete yet:
+tests, as does `asyncio-http get URL`. Several obligations are still only partly met:
 read [ROADMAP.md](ROADMAP.md) for what is missing before depending on any of it.
 
 asyncio-http -- HTTP/1.1 client on asyncio, standard library only
