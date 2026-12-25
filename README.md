@@ -73,7 +73,11 @@ Differences that can bite code moved across:
 - No timeout applies unless you give one. `timeout` (or `total`) covers the whole `async with`
   block, including your own processing inside it.
 - A header name or value that could change the message's framing raises `ValueError`, as does a
-  `Transfer-Encoding` request header. `Content-Length` is always computed.
+  value outside ISO-8859-1 (aiohttp sends those as UTF-8) or a `Transfer-Encoding` request header.
+  `Content-Length` is always computed.
+- A response header section is limited to 64 KiB and 128 fields of 8190 bytes each.
+- A host name is IDNA-encoded with the standard library's IDNA 2003 codec. One holding `ß`, `ς` or
+  a zero-width joiner is refused, because that codec would name a different host: pass `xn--`.
 
 A connection is reused only after its body was read to the end. If a reused connection turns out
 to be dead, an idempotent request is sent again once on a new one (RFC 9110 section 9.2.2).

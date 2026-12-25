@@ -4,6 +4,25 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+### Changed
+
+- A response header section is bounded: 8190 bytes for a line or field and 128 fields, as in
+  aiohttp, and 64 KiB in all. Trailer sections have the same count and total bounds.
+- A single LF ends a status line or header field (RFC 9112 section 2.2), and such a connection is
+  not reused. Chunk framing still requires CRLF.
+- `Location` is read as UTF-8 and, when repeated, the first one is the value.
+
+### Fixed
+
+- A timeout of `0` means no limit instead of failing at once.
+- A non-ASCII host name is IDNA-encoded. Names holding a character that IDNA 2003 would map away
+  (such as `ß`) are refused; give their `xn--` form.
+- A header value outside ISO-8859-1 raises `ValueError` naming the field, instead of
+  `UnicodeEncodeError` carrying the whole request.
+- A raw UTF-8 `Location` is no longer encoded twice.
+- An obs-folded response field is unfolded instead of refused (RFC 9112 section 5.2).
+- A trailing dot in an https host name no longer fails certificate verification.
+
 ## 0.1.0 - 2026-12-23
 
 Gaps are listed per row in [ROADMAP.md](ROADMAP.md).
