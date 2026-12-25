@@ -133,3 +133,44 @@ async def test_a_trailing_dot_does_not_reach_certificate_verification(
             await request("GET", "https://localhost./")
     # The name is still looked up as written: the dot says it is fully qualified.
     assert seen == [("localhost.", "localhost")]
+
+
+def redirect(*locations: bytes) -> bytes:
+    fields = b"".join(b"Location: " + value + b"\r\n" for value in locations)
+    return b"HTTP/1.1 302 Found\r\n" + fields + b"Content-Length: 0\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [
+        ("/\u00e9/x".encode(), b"/%C3%A9/x"),
+        (b"/%C3%A9/x", b"/%C3%A9/x"),
+        (b"/\xe9/x?q=\xe9", b"/%E9/x?q=%E9"),  # not UTF-8: the octets go back as they came
+    ],
+)
+async def test_a_raw_location_is_not_encoded_twice(location: bytes, target: bytes) -> None:
+    async with serve(redirect(location), OK) as (port, heads):
+        assert (await request("GET", f"http://127.0.0.1:{port}/")).body == b"ok"
+    assert heads[1].split(b" ")[1] == target
+
+
+async def test_a_raw_utf8_location_read_by_the_caller_can_be_requested() -> None:
+    async with serve(redirect("/\u00e9".encode()), OK) as (port, heads), Session() as s:
+        base = f"http://127.0.0.1:{port}"
+        async with s.get(base + "/") as resp:
+            location = resp.headers.get("Location")
+        assert location == "/\u00e9"
+        async with s.get(base + location) as resp:
+            assert await resp.read() == b"ok"
+    assert heads[1].startswith(b"GET /%C3%A9 ")
+
+
+async def test_the_first_of_two_locations_wins() -> None:
+    both = redirect(b"/first", b"/second")
+    async with serve(both, OK) as (port, heads), Session() as s:
+        async with s.get(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.headers.get("location") == resp.headers["Location"] == "/first"
+            assert resp.headers.getall("location") == ["/first", "/second"]
+    async with serve(both, OK) as (port, heads):
+        assert (await request("GET", f"http://127.0.0.1:{port}/")).body == b"ok"
+        assert heads[1].startswith(b"GET /first ")

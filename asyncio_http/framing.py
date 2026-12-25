@@ -19,6 +19,7 @@ __all__ = [
     "ServerDisconnectedError",
     "check_field",
     "content_length",
+    "decode_field",
     "host_and_authority",
     "is_chunked",
     "parse_chunk_size",
@@ -96,8 +97,22 @@ def host_and_authority(parts: SplitResult) -> tuple[str, str]:
 
 def quote_target(path: str, query: str) -> str:
     """The origin-form request target, with spaces and control characters percent-encoded."""
-    target = quote(path or "/", safe="/%:@!$&'()*+,;=~-._")
-    return target + (f"?{quote(query, safe='/%:@!$&()*+,;=?~-._[]' + chr(39))}" if query else "")
+    target = quote(path or "/", safe="/%:@!$&'()*+,;=~-._", errors="surrogateescape")
+    if not query:
+        return target
+    safe = "/%:@!$&'()*+,;=?~-._[]"
+    return f"{target}?{quote(query, safe=safe, errors='surrogateescape')}"
+
+
+def decode_field(name: str, value: bytes) -> str:
+    """A received field value as text: ISO-8859-1 (RFC 9110 5.5), except ``Location``.
+
+    Servers send raw UTF-8 there. Reading it as such, and keeping any other octet as a surrogate escape,
+    lets :func:`quote_target` send back exactly the octets that arrived.
+    """
+    if name.lower() == "location":
+        return value.decode("utf-8", "surrogateescape")
+    return value.decode("latin-1")
 
 
 def parse_chunk_size(line: bytes) -> int:

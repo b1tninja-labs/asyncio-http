@@ -15,6 +15,7 @@ from .framing import (
     MAX_HEADERS,
     HTTPError,
     check_field,
+    decode_field,
     host_and_authority,
     quote_target,
     read_body,
@@ -34,7 +35,10 @@ class Response:
     def header(self, name: str) -> str | None:
         lowered = name.lower()
         values = [v for k, v in self.headers if k.lower() == lowered]
-        return ", ".join(values) if values else None
+        if not values:
+            return None
+        # Location is not a list, so a second one is not part of the first (RFC 9110 10.2.2).
+        return values[0] if lowered == "location" else ", ".join(values)
 
 
 async def _once(
@@ -83,7 +87,8 @@ async def _once(
                 name, sep, value = line.partition(b":")
                 if not sep or not name or name != name.strip():
                     raise HTTPError("bad header field")
-                hdrs.append((name.decode("latin-1"), value.strip().decode("latin-1")))
+                field = name.decode("latin-1")
+                hdrs.append((field, decode_field(field, value.strip())))
             if 100 <= status < 200 and status != 101:
                 continue  # interim response
             break

@@ -28,6 +28,7 @@ from .framing import (
     ServerDisconnectedError,
     check_field,
     content_length,
+    decode_field,
     host_and_authority,
     is_chunked,
     parse_chunk_size,
@@ -49,7 +50,10 @@ def _buffered(reader: asyncio.StreamReader) -> bytes:
 
 
 class Headers(Mapping[str, str]):
-    """Response header fields: case-insensitive lookup, repeated fields joined with ``", "`` (RFC 9110 5.3)."""
+    """Response header fields: case-insensitive lookup, repeated fields joined with ``", "`` (RFC 9110 5.3).
+
+    ``Location`` is the exception: it is not a list, so the first one is the value (RFC 9110 10.2.2).
+    """
 
     def __init__(self, pairs: list[tuple[str, str]]) -> None:
         self._pairs = list(pairs)
@@ -59,7 +63,7 @@ class Headers(Mapping[str, str]):
         values = [v for k, v in self._pairs if k.lower() == lowered]
         if not values:
             raise KeyError(key)
-        return ", ".join(values)
+        return values[0] if lowered == "location" else ", ".join(values)
 
     def __iter__(self) -> Iterator[str]:
         seen: set[str] = set()
@@ -549,7 +553,8 @@ class Session:
                     name, sep, value = line.partition(b":")
                     if not sep or not name or name != name.strip():
                         raise HTTPError("bad header field")
-                    pairs.append((name.decode("latin-1"), value.strip().decode("latin-1")))
+                    field = name.decode("latin-1")
+                    pairs.append((field, decode_field(field, value.strip())))
                 if 100 <= status < 200 and status != 101:
                     continue  # interim response
                 break
