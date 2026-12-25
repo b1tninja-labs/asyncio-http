@@ -28,6 +28,7 @@ from .framing import (
     ServerDisconnectedError,
     check_field,
     content_length,
+    host_and_authority,
     is_chunked,
     parse_chunk_size,
     quote_target,
@@ -461,12 +462,13 @@ class Session:
             extra = urlencode(params)
             query = f"{query}&{extra}" if query else extra
         target = quote_target(parts.path, query)
-        full_url = f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{target}"
+        host, authority = host_and_authority(parts)
+        full_url = f"{parts.scheme}://{authority}{target}"
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        key = (parts.scheme, parts.hostname, port)
+        key = (parts.scheme, host, port)
 
         fields: dict[str, str] = {
-            "Host": parts.netloc.rsplit("@", 1)[-1],
+            "Host": authority,
             "Accept": "*/*",
             "User-Agent": _USER_AGENT,
         }

@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Iterable
-from urllib.parse import quote
+from urllib.parse import SplitResult, quote
 
 __all__ = [
     "MAX_HEADERS",
@@ -19,6 +19,7 @@ __all__ = [
     "ServerDisconnectedError",
     "check_field",
     "content_length",
+    "host_and_authority",
     "is_chunked",
     "parse_chunk_size",
     "quote_target",
@@ -67,6 +68,30 @@ def check_field(name: str, value: str) -> None:
     # Checked here because a failed ``encode`` raises an error that carries the whole request.
     if any(ord(c) > 0xFF for c in value):
         raise ValueError(f"a character outside ISO-8859-1 in the value of {name!r}")
+
+
+# IDNA 2008 keeps these four; the IDNA 2003 codec in the standard library maps or drops them.
+_DEVIATIONS = "\u00df\u03c2\u200c\u200d"
+
+
+def host_and_authority(parts: SplitResult) -> tuple[str, str]:
+    """The host to connect to and the ``Host`` value for a URL with a host, userinfo left out.
+
+    A non-ASCII name is IDNA-encoded before lookup (RFC 3986 section 3.2.2).
+    """
+    host = parts.hostname or ""
+    if host.isascii():
+        return host, parts.netloc.rsplit("@", 1)[-1]
+    refused = HTTPError(
+        f"cannot encode the internationalized host name {host!r}; give its xn-- form"
+    )
+    if any(c in host for c in _DEVIATIONS):
+        raise refused
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise refused from None
+    return host, host if parts.port is None else f"{host}:{parts.port}"
 
 
 def quote_target(path: str, query: str) -> str:

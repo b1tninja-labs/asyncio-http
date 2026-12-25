@@ -15,6 +15,7 @@ from .framing import (
     MAX_HEADERS,
     HTTPError,
     check_field,
+    host_and_authority,
     quote_target,
     read_body,
     read_line,
@@ -49,13 +50,13 @@ async def _once(
     tls = parts.scheme == "https"
     port = parts.port or (443 if tls else 80)
     ctx = (ssl_context or ssl.create_default_context()) if tls else None
+    host, authority = host_and_authority(parts)
     reader, writer = await asyncio.open_connection(
-        parts.hostname, port, ssl=ctx, server_hostname=parts.hostname if tls else None
+        host, port, ssl=ctx, server_hostname=host if tls else None
     )
     try:
         target = quote_target(parts.path, parts.query)
-        host = parts.netloc.rsplit("@", 1)[-1]
-        fields = {"Host": host, "Connection": "close", **headers}
+        fields = {"Host": authority, "Connection": "close", **headers}
         if body or method in ("POST", "PUT", "PATCH"):
             fields["Content-Length"] = str(len(body))
         check_field(method, "")

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 
-from asyncio_http import ClientTimeout, Session, request
+from asyncio_http import ClientTimeout, HTTPError, Session, request
 
 OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 
@@ -73,3 +74,41 @@ async def test_a_refused_header_value_is_not_in_the_error(secret: str, through: 
     assert error.__cause__ is None
     assert error.__context__ is None
     assert "SECRETTOKEN" not in str(error) + repr(error) + repr(error.args)
+
+
+@pytest.mark.parametrize(
+    ("name", "encoded"),
+    [("b\u00fccher.example", "xn--bcher-kva.example"), ("\u4f8b\u3048.test", "xn--r8jz45g.test")],
+)
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_a_non_ascii_host_is_idna_encoded(
+    monkeypatch: pytest.MonkeyPatch, name: str, encoded: str, through: str
+) -> None:
+    dialled: list[str] = []
+    real = asyncio.open_connection
+
+    async def local(host: str, port: int, **kwargs: Any) -> Any:
+        dialled.append(host)
+        return await real("127.0.0.1", port, **kwargs)
+
+    async with serve(OK) as (port, heads), Session() as s:
+        monkeypatch.setattr(asyncio, "open_connection", local)
+        url = f"http://user:pw@{name}:{port}/"
+        if through == "session":
+            async with s.get(url) as resp:
+                assert resp.url == f"http://{encoded}:{port}/"
+        else:
+            await request("GET", url)
+    assert dialled == [encoded]
+    assert f"\r\nHost: {encoded}:{port}\r\n".encode() in heads[0]
+
+
+@pytest.mark.parametrize("name", ["fa\u00df.example", "a\u200db.example", "\u00fc..example"])
+async def test_a_host_the_standard_library_cannot_encode_faithfully_is_refused(name: str) -> None:
+    # Python's codec is IDNA 2003: it would turn "fa\u00df" into "fass", which is somebody else's name.
+    async with Session() as s:
+        with pytest.raises(HTTPError, match="internationalized"):
+            async with s.get(f"http://{name}/", timeout=5):
+                pass
+    with pytest.raises(HTTPError, match="internationalized"):
+        await request("GET", f"http://{name}/", timeout=5)
