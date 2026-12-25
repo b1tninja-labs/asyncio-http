@@ -340,7 +340,8 @@ class Session:
     async def _connect(self, key: tuple[str, str, int], timeout: float | None) -> _Conn:
         scheme, host, port = key
         tls = scheme == "https"
-        async with asyncio.timeout(self._connect_timeout if timeout is None else timeout):
+        limit = self._connect_timeout if timeout is None else timeout
+        async with asyncio.timeout(limit or None):
             reader, writer = await asyncio.open_connection(
                 host,
                 port,
@@ -391,7 +392,7 @@ class Session:
         """Send one request and yield the response once its header section has arrived.
 
         ``data`` is ``bytes`` or ``str`` (sent as UTF-8); ``json`` is serialised and sent with
-        ``Content-Type: application/json``. ``timeout`` is seconds or a :class:`ClientTimeout`.
+        ``Content-Type: application/json``. ``timeout`` is seconds or a :class:`ClientTimeout`; a bound of ``0`` means no limit.
         """
         if self._closed:
             raise RuntimeError("the session is closed")
@@ -409,7 +410,8 @@ class Session:
             connect_timeout = timeout.sock_connect
             read_timeout = timeout.sock_read if read_timeout is None else read_timeout
             timeout = timeout.total
-        async with asyncio.timeout(timeout):
+        read_timeout = read_timeout or None  # 0 is "no limit", as it is in aiohttp
+        async with asyncio.timeout(timeout or None):
             resp = await self._send(
                 method.upper(), url, headers, params, data, read_timeout, connect_timeout
             )

@@ -105,7 +105,10 @@ async def request(
     max_redirects: int = 5,
     ssl_context: ssl.SSLContext | None = None,
 ) -> Response:
-    """Send one request (RFC 9110), following redirects, within ``timeout`` seconds in total."""
+    """Send one request (RFC 9110), following redirects, within ``timeout`` seconds in total.
+
+    A ``timeout`` of ``0`` or ``None`` means no limit.
+    """
 
     async def run() -> Response:
         m, u, b = method.upper(), url, body
@@ -126,5 +129,5 @@ async def request(
             return resp
         raise HTTPError("too many redirects")
 
-    async with asyncio.timeout(timeout):
+    async with asyncio.timeout(timeout or None):
         return await run()
