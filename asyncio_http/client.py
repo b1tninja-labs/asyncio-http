@@ -71,7 +71,7 @@ async def _once(
         writer.write(head.encode("latin-1") + b"\r\n" + body)
         await writer.drain()
         while True:
-            first, fields, _ = await read_head(reader)
+            first, received, _ = await read_head(reader)
             status_line = first.split(b" ", 2)
             if len(status_line) < 2 or not status_line[0].startswith(b"HTTP/1."):
                 raise HTTPError("bad status line")
@@ -83,7 +83,7 @@ async def _once(
             if 100 <= status < 200 and status != 101:
                 continue  # interim response
             break
-        hdrs = [(n.decode("latin-1"), decode_field(n.decode("latin-1"), v)) for n, v in fields]
+        hdrs = [(n.decode("latin-1"), decode_field(n.decode("latin-1"), v)) for n, v in received]
         if method == "HEAD" or status in (204, 304) or status == 101:
             return Response(status, reason, hdrs, b"")
         return Response(status, reason, hdrs, await read_body(reader, hdrs))

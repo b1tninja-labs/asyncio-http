@@ -35,6 +35,15 @@ async def serve(*payloads: bytes) -> AsyncIterator[tuple[int, list[bytes]]]:
         yield server.sockets[0].getsockname()[1], heads
 
 
+async def fetch(through: str, session: Session, url: str, **kwargs: Any) -> None:
+    """One GET, by way of ``Session`` or of ``request``."""
+    if through == "session":
+        async with session.get(url, **kwargs) as resp:
+            await resp.read()
+    else:
+        await request("GET", url, **kwargs)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -44,9 +53,12 @@ async def serve(*payloads: bytes) -> AsyncIterator[tuple[int, list[bytes]]]:
     ],
 )
 async def test_a_zero_timeout_is_no_limit(kwargs: dict[str, object]) -> None:
-    async with serve(OK) as (port, _), Session(connect_timeout=0) as s:
-        async with s.get(f"http://127.0.0.1:{port}/", **kwargs) as resp:
-            assert await resp.read() == b"ok"
+    async with (
+        serve(OK) as (port, _),
+        Session(connect_timeout=0) as s,
+        s.get(f"http://127.0.0.1:{port}/", **kwargs) as resp,
+    ):
+        assert await resp.read() == b"ok"
 
 
 async def test_a_zero_timeout_is_no_limit_for_request() -> None:
@@ -63,11 +75,7 @@ async def test_a_refused_header_value_is_not_in_the_error(secret: str, through: 
     async with serve(OK) as (port, heads), Session() as s:
         url = f"http://127.0.0.1:{port}/"
         with pytest.raises(ValueError, match="Authorization") as caught:
-            if through == "session":
-                async with s.get(url, headers=headers):
-                    pass
-            else:
-                await request("GET", url, headers=headers)
+            await fetch(through, s, url, headers=headers)
     assert not heads
     error: BaseException | None = caught.value
     assert error is not None
@@ -125,12 +133,9 @@ async def test_a_trailing_dot_does_not_reach_certificate_verification(
         raise ConnectionRefusedError
 
     monkeypatch.setattr(asyncio, "open_connection", refuse)
-    with pytest.raises(ConnectionRefusedError):
-        if through == "session":
-            async with Session() as s, s.get("https://localhost./"):
-                pass
-        else:
-            await request("GET", "https://localhost./")
+    async with Session() as s:
+        with pytest.raises(ConnectionRefusedError):
+            await fetch(through, s, "https://localhost./")
     # The name is still looked up as written: the dot says it is fully qualified.
     assert seen == [("localhost.", "localhost")]
 
@@ -167,10 +172,13 @@ async def test_a_raw_utf8_location_read_by_the_caller_can_be_requested() -> None
 
 async def test_the_first_of_two_locations_wins() -> None:
     both = redirect(b"/first", b"/second")
-    async with serve(both, OK) as (port, heads), Session() as s:
-        async with s.get(f"http://127.0.0.1:{port}/") as resp:
-            assert resp.headers.get("location") == resp.headers["Location"] == "/first"
-            assert resp.headers.getall("location") == ["/first", "/second"]
+    async with (
+        serve(both, OK) as (port, heads),
+        Session() as s,
+        s.get(f"http://127.0.0.1:{port}/") as resp,
+    ):
+        assert resp.headers.get("location") == resp.headers["Location"] == "/first"
+        assert resp.headers.getall("location") == ["/first", "/second"]
     async with serve(both, OK) as (port, heads):
         assert (await request("GET", f"http://127.0.0.1:{port}/")).body == b"ok"
         assert heads[1].startswith(b"GET /first ")
@@ -283,15 +291,14 @@ async def test_an_oversized_header_section_is_refused(payload: bytes, through: s
     async with serve(payload) as (port, _), Session() as s:
         url = f"http://127.0.0.1:{port}/"
         with pytest.raises(HTTPError, match=r"too long|too many|too large"):
-            if through == "session":
-                async with s.get(url, timeout=5) as resp:
-                    await resp.read()
-            else:
-                await request("GET", url, timeout=5)
+            await fetch(through, s, url, timeout=5)
 
 
 async def test_a_large_but_ordinary_header_section_is_read() -> None:
     fields = b"Set-Cookie: " + b"a" * 8000 + b"\r\n" + b"X: a\r\n" * 100
-    async with serve(head_with(fields)) as (port, _), Session() as s:
-        async with s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            assert await resp.read() == b"ok"
+    async with (
+        serve(head_with(fields)) as (port, _),
+        Session() as s,
+        s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp,
+    ):
+        assert await resp.read() == b"ok"
