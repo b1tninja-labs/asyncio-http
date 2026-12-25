@@ -12,14 +12,13 @@ from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
 from .framing import (
-    MAX_HEADERS,
     HTTPError,
     check_field,
     decode_field,
     host_and_authority,
     quote_target,
     read_body,
-    read_line,
+    read_head,
 )
 
 __all__ = ["HTTPError", "Response", "request"]
@@ -72,7 +71,8 @@ async def _once(
         writer.write(head.encode("latin-1") + b"\r\n" + body)
         await writer.drain()
         while True:
-            status_line = (await read_line(reader)).split(b" ", 2)
+            first, fields, _ = await read_head(reader)
+            status_line = first.split(b" ", 2)
             if len(status_line) < 2 or not status_line[0].startswith(b"HTTP/1."):
                 raise HTTPError("bad status line")
             try:
@@ -80,18 +80,10 @@ async def _once(
             except ValueError as exc:
                 raise HTTPError("bad status code") from exc
             reason = status_line[2].decode("latin-1") if len(status_line) > 2 else ""
-            hdrs: list[tuple[str, str]] = []
-            while line := await read_line(reader):
-                if len(hdrs) >= MAX_HEADERS:
-                    raise HTTPError("too many header fields")
-                name, sep, value = line.partition(b":")
-                if not sep or not name or name != name.strip():
-                    raise HTTPError("bad header field")
-                field = name.decode("latin-1")
-                hdrs.append((field, decode_field(field, value.strip())))
             if 100 <= status < 200 and status != 101:
                 continue  # interim response
             break
+        hdrs = [(n.decode("latin-1"), decode_field(n.decode("latin-1"), v)) for n, v in fields]
         if method == "HEAD" or status in (204, 304) or status == 101:
             return Response(status, reason, hdrs, b"")
         return Response(status, reason, hdrs, await read_body(reader, hdrs))

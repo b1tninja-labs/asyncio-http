@@ -21,8 +21,6 @@ from typing import Any
 from urllib.parse import unquote, urlencode, urlsplit
 
 from .framing import (
-    MAX_HEADERS,
-    MAX_LINE,
     ClientResponseError,
     HTTPError,
     ServerDisconnectedError,
@@ -33,6 +31,9 @@ from .framing import (
     is_chunked,
     parse_chunk_size,
     quote_target,
+    read_head,
+    read_line,
+    read_trailers,
 )
 
 __all__ = ["BodyStream", "ClientTimeout", "Headers", "Session", "StreamResponse"]
@@ -113,26 +114,6 @@ class _Conn:
             await self.writer.wait_closed()
 
 
-class _NoResponseError(Exception):
-    """The peer closed a connection before sending a single byte of a response."""
-
-
-async def _line(reader: asyncio.StreamReader, *, first: bool = False) -> bytes:
-    try:
-        line = await reader.readuntil(b"\r\n")
-    except asyncio.LimitOverrunError as exc:
-        raise HTTPError("line too long") from exc
-    except asyncio.IncompleteReadError as exc:
-        if first and not exc.partial:
-            raise _NoResponseError from exc
-        raise HTTPError("connection closed mid-message") from exc
-    if len(line) > MAX_LINE:
-        raise HTTPError("line too long")
-    if any(c in line[:-2] for c in (b"\r", b"\n", b"\0")):
-        raise HTTPError("bare CR, LF or NUL in a line")
-    return line[:-2]
-
-
 class BodyStream:
     """A response body, read as it arrives. ``read``, ``readany`` and ``readexactly`` return ``b""`` or raise
     :class:`asyncio.IncompleteReadError` at the end, as :class:`asyncio.StreamReader` does."""
@@ -187,10 +168,9 @@ class BodyStream:
             return data
         # chunked
         if self._chunk_left == 0:
-            size = parse_chunk_size(await _line(reader))
+            size = parse_chunk_size(await read_line(reader))
             if size == 0:
-                while await _line(reader):  # trailer section
-                    pass
+                await read_trailers(reader)
                 self._finish(True)
                 return b""
             self._chunk_left = size
@@ -199,7 +179,7 @@ class BodyStream:
             raise HTTPError("truncated chunk")
         self._chunk_left -= len(data)
         if self._chunk_left == 0:
-            if await _line(reader):
+            if await read_line(reader):
                 raise HTTPError("chunk not followed by CRLF")
             # A caller that reads exactly its data never asks for the last chunk; take it if it is here.
             if _buffered(reader).startswith(b"0\r\n\r\n"):
@@ -511,13 +491,11 @@ class Session:
                 return await self._exchange(
                     conn, method, full_url, wire, request_closes, read_timeout
                 )
-            except (_NoResponseError, ConnectionError, ssl.SSLError) as exc:
+            except (ServerDisconnectedError, ConnectionError, ssl.SSLError):
                 conn.writer.close()
                 if conn.reused and method in _IDEMPOTENT and attempt == 0:
                     attempt += 1  # a pooled connection the server had already closed
                     continue
-                if isinstance(exc, _NoResponseError):
-                    raise ServerDisconnectedError("connection closed before any response") from exc
                 raise
             except BaseException:
                 conn.writer.close()
@@ -535,9 +513,12 @@ class Session:
         reader = conn.reader
         conn.writer.write(wire)
         await conn.writer.drain()
+        lenient = False
         async with asyncio.timeout(read_timeout):
             while True:
-                status_line = (await _line(reader, first=True)).split(b" ", 2)
+                first, fields, bare_lf = await read_head(reader)
+                lenient = lenient or bare_lf
+                status_line = first.split(b" ", 2)
                 if len(status_line) < 2 or not status_line[0].startswith(b"HTTP/1."):
                     raise HTTPError("bad status line")
                 try:
@@ -546,22 +527,16 @@ class Session:
                     raise HTTPError("bad status code") from exc
                 version = status_line[0].decode("latin-1")
                 reason = status_line[2].decode("latin-1") if len(status_line) > 2 else ""
-                pairs: list[tuple[str, str]] = []
-                while line := await _line(reader):
-                    if len(pairs) >= MAX_HEADERS:
-                        raise HTTPError("too many header fields")
-                    name, sep, value = line.partition(b":")
-                    if not sep or not name or name != name.strip():
-                        raise HTTPError("bad header field")
-                    field = name.decode("latin-1")
-                    pairs.append((field, decode_field(field, value.strip())))
                 if 100 <= status < 200 and status != 101:
                     continue  # interim response
                 break
+        pairs = [(n.decode("latin-1"), decode_field(n.decode("latin-1"), v)) for n, v in fields]
         headers = Headers(pairs)
         tokens = {t.strip().lower() for v in headers.getall("connection") for t in v.split(",")}
         keep_alive = (
             not request_closes
+            # Someone between here and the server may not take a bare LF as a line end.
+            and not lenient
             and "close" not in tokens
             and (version != "HTTP/1.0" or "keep-alive" in tokens)
         )

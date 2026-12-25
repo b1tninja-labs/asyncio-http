@@ -25,7 +25,9 @@ __all__ = [
     "parse_chunk_size",
     "quote_target",
     "read_body",
+    "read_head",
     "read_line",
+    "read_trailers",
 ]
 
 MAX_LINE = 65536
@@ -141,18 +143,73 @@ def content_length(values: Iterable[str]) -> int | None:
     return int(value)
 
 
-async def read_line(reader: asyncio.StreamReader) -> bytes:
+async def _terminated(reader: asyncio.StreamReader, *, first: bool = False) -> bytes:
     try:
-        line = await reader.readuntil(b"\r\n")
+        return await reader.readuntil(b"\n")
     except asyncio.LimitOverrunError as exc:
         raise HTTPError("line too long") from exc
     except asyncio.IncompleteReadError as exc:
+        if first and not exc.partial:
+            raise ServerDisconnectedError("connection closed before any response") from exc
         raise HTTPError("connection closed mid-message") from exc
+
+
+def _checked(line: bytes) -> bytes:
     if len(line) > MAX_LINE:
         raise HTTPError("line too long")
-    if any(c in line[:-2] for c in (b"\r", b"\n", b"\0")):
+    if any(c in line for c in (b"\r", b"\n", b"\0")):
         raise HTTPError("bare CR, LF or NUL in a line")
-    return line[:-2]
+    return line
+
+
+async def read_line(reader: asyncio.StreamReader) -> bytes:
+    """One line of the chunked coding, which ends in CRLF and nothing else (RFC 9112 7.1)."""
+    raw = await _terminated(reader)
+    if not raw.endswith(b"\r\n"):
+        raise HTTPError("bare CR, LF or NUL in a line")
+    return _checked(raw[:-2])
+
+
+async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, list[tuple[bytes, bytes]], bool]:
+    """A response's status line and fields, and whether any of those lines ended in a bare LF.
+
+    A single LF ends a line here (RFC 9112 2.2 allows it), and an obs-fold is replaced by a space
+    (RFC 9112 5.2 requires it of a user agent). Raises :class:`ServerDisconnectedError` if the
+    connection ends before the first byte.
+    """
+    bare_lf = False
+
+    async def line(*, first: bool = False) -> bytes:
+        nonlocal bare_lf
+        raw = await _terminated(reader, first=first)
+        if raw.endswith(b"\r\n"):
+            return _checked(raw[:-2])
+        bare_lf = True
+        return _checked(raw[:-1])
+
+    status_line = await line(first=True)
+    fields: list[tuple[bytes, bytes]] = []
+    while text := await line():
+        if text.startswith((b" ", b"\t")):
+            # Before the first field this is not a fold, and RFC 9112 2.2 lets us reject it.
+            if not fields:
+                raise HTTPError("whitespace before the first header field")
+            name, value = fields[-1]
+            fields[-1] = (name, (value + b" " + text.strip()).strip())
+            continue
+        if len(fields) >= MAX_HEADERS:
+            raise HTTPError("too many header fields")
+        name, sep, value = text.partition(b":")
+        if not sep or not name or name != name.strip():
+            raise HTTPError("bad header field")
+        fields.append((name, value.strip()))
+    return status_line, fields, bare_lf
+
+
+async def read_trailers(reader: asyncio.StreamReader) -> None:
+    """Consume the trailer section and the empty line that ends a chunked body (RFC 9112 7.1.2)."""
+    while await read_line(reader):
+        pass
 
 
 async def read_body(reader: asyncio.StreamReader, headers: list[tuple[str, str]]) -> bytes:
@@ -165,8 +222,7 @@ async def read_body(reader: asyncio.StreamReader, headers: list[tuple[str, str]]
         while True:
             size = parse_chunk_size(await read_line(reader))
             if size == 0:
-                while await read_line(reader):  # trailer section
-                    pass
+                await read_trailers(reader)
                 return bytes(out)
             try:
                 out += await reader.readexactly(size)

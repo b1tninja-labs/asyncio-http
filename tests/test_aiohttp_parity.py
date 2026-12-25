@@ -174,3 +174,86 @@ async def test_the_first_of_two_locations_wins() -> None:
     async with serve(both, OK) as (port, heads):
         assert (await request("GET", f"http://127.0.0.1:{port}/")).body == b"ok"
         assert heads[1].startswith(b"GET /first ")
+
+
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_bare_lf_line_endings_are_read(through: str) -> None:
+    # RFC 9112 section 2.2: a recipient MAY take a single LF as the end of the start-line and of a field.
+    async with serve(OK.replace(b"\r\n", b"\n")) as (port, heads), Session() as s:
+        url = f"http://127.0.0.1:{port}/"
+        for _ in range(2):
+            if through == "session":
+                async with s.get(url, timeout=5) as resp:
+                    assert await resp.read() == b"ok"
+            else:
+                assert (await request("GET", url, timeout=5)).body == b"ok"
+    assert len(heads) == 2
+
+
+async def test_a_connection_that_sent_bare_lf_is_not_reused() -> None:
+    connections: list[int] = []
+
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        connections.append(1)
+        try:
+            while True:
+                await r.readuntil(b"\r\n\r\n")
+                w.write(OK.replace(b"\r\n", b"\n"))
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+    server = await asyncio.start_server(h, "127.0.0.1", 0)
+    async with server, Session() as s:
+        for _ in range(2):
+            async with s.get(
+                f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/", timeout=5
+            ) as resp:
+                assert await resp.read() == b"ok"
+    assert len(connections) == 2
+
+
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_obs_fold_becomes_a_space(through: str) -> None:
+    # RFC 9112 section 5.2: a user agent MUST replace each obs-fold with one or more SP.
+    payload = b"HTTP/1.1 200 OK\r\nX-A: b \r\n  c\r\n\td\r\nContent-Length: 2\r\n\r\nok"
+    async with serve(payload) as (port, _), Session() as s:
+        url = f"http://127.0.0.1:{port}/"
+        if through == "session":
+            async with s.get(url, timeout=5) as resp:
+                assert resp.headers["X-A"] == "b c d"
+                assert await resp.read() == b"ok"
+        else:
+            assert (await request("GET", url, timeout=5)).header("X-A") == "b c d"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        b" Content-Length: 2\r\n",  # whitespace before the first field (RFC 9112 section 2.2)
+        b"Content-Length: 2\r\n 0\r\n",  # unfolds to "2 0", which is no length
+        b"Transfer-Encoding: chunked\r\n x\r\n",
+        b"Content-Length : 2\r\n",
+        b"X: a\rContent-Length: 2\r\n",
+        b"Content-Length: 2\nContent-Length: 3\r\n",
+    ],
+)
+async def test_lenient_parsing_keeps_framing_strict(fields: bytes) -> None:
+    async with serve(b"HTTP/1.1 200 OK\r\n" + fields + b"\r\nok") as (port, _), Session() as s:
+        with pytest.raises(HTTPError):
+            async with s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                await resp.read()
+        with pytest.raises(HTTPError):
+            await request("GET", f"http://127.0.0.1:{port}/", timeout=5)
+
+
+@pytest.mark.parametrize("body", [b"2\nok\r\n0\r\n\r\n", b"2\r\nok\n0\r\n\r\n", b"0\r\nX: y\n\n"])
+async def test_bare_lf_in_chunk_framing_is_refused_at_once(body: bytes) -> None:
+    # The MAY covers the start-line and fields, not the chunked coding.
+    payload = b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n" + body
+    async with serve(payload) as (port, _), Session() as s:
+        with pytest.raises(HTTPError):
+            async with s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                await resp.read()

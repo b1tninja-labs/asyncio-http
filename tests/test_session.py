@@ -301,7 +301,7 @@ async def _raw(payload: bytes) -> tuple[asyncio.Server, str]:
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: \xb2\r\n\r\n",
-        b"HTTP/1.1 200 OK\r\nX: a\nContent-Length: 9\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX: a\rContent-Length: 9\r\n\r\n",
     ],
 )
 async def test_malformed_framing_is_an_error(payload: bytes) -> None:
