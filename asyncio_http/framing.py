@@ -56,11 +56,17 @@ _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")  # RFC 9110 5.6.2
 
 
 def check_field(name: str, value: str) -> None:
-    """Refuse an outgoing field that could change the message's framing (RFC 9110 5.5)."""
+    """Refuse an outgoing field that could change the message's framing, or cannot be sent (RFC 9110 5.5).
+
+    The error names the field and never quotes its value, which is often a credential.
+    """
     if not _TOKEN.fullmatch(name):
         raise ValueError(f"invalid header or method name: {name!r}")
     if any(c in value for c in "\r\n\0"):
         raise ValueError(f"CR, LF or NUL in the value of {name!r}")
+    # Checked here because a failed ``encode`` raises an error that carries the whole request.
+    if any(ord(c) > 0xFF for c in value):
+        raise ValueError(f"a character outside ISO-8859-1 in the value of {name!r}")
 
 
 def quote_target(path: str, query: str) -> str:

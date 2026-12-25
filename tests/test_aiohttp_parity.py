@@ -51,3 +51,25 @@ async def test_a_zero_timeout_is_no_limit(kwargs: dict[str, object]) -> None:
 async def test_a_zero_timeout_is_no_limit_for_request() -> None:
     async with serve(OK) as (port, _):
         assert (await request("GET", f"http://127.0.0.1:{port}/", timeout=0)).body == b"ok"
+
+
+@pytest.mark.parametrize(
+    "secret", ["SECRETTOKEN\u2019", "SECRETTOKEN\udce9", "SECRETTOKEN\r\nX: y"]
+)
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_a_refused_header_value_is_not_in_the_error(secret: str, through: str) -> None:
+    headers = {"Authorization": f"Bearer {secret}"}
+    async with serve(OK) as (port, heads), Session() as s:
+        url = f"http://127.0.0.1:{port}/"
+        with pytest.raises(ValueError, match="Authorization") as caught:
+            if through == "session":
+                async with s.get(url, headers=headers):
+                    pass
+            else:
+                await request("GET", url, headers=headers)
+    assert not heads
+    error: BaseException | None = caught.value
+    assert error is not None
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert "SECRETTOKEN" not in str(error) + repr(error) + repr(error.args)

@@ -475,7 +475,9 @@ class Session:
             raise ValueError("Transfer-Encoding is not supported on requests")
         if parts.username is not None and "authorization" not in lowered:
             pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
-            fields["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode("ascii")
+            fields["Authorization"] = "Basic " + base64.b64encode(
+                pair.encode(errors="surrogatepass")
+            ).decode("ascii")
         if data is not None and "content-type" not in lowered:
             fields["Content-Type"] = "application/octet-stream"
         # Field names are case-insensitive: a caller's field replaces the default however it is spelled.
