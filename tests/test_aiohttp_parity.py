@@ -112,3 +112,24 @@ async def test_a_host_the_standard_library_cannot_encode_faithfully_is_refused(n
                 pass
     with pytest.raises(HTTPError, match="internationalized"):
         await request("GET", f"http://{name}/", timeout=5)
+
+
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_a_trailing_dot_does_not_reach_certificate_verification(
+    monkeypatch: pytest.MonkeyPatch, through: str
+) -> None:
+    seen: list[tuple[str, str]] = []
+
+    async def refuse(host: str, port: int, **kwargs: Any) -> Any:
+        seen.append((host, kwargs["server_hostname"]))
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(asyncio, "open_connection", refuse)
+    with pytest.raises(ConnectionRefusedError):
+        if through == "session":
+            async with Session() as s, s.get("https://localhost./"):
+                pass
+        else:
+            await request("GET", "https://localhost./")
+    # The name is still looked up as written: the dot says it is fully qualified.
+    assert seen == [("localhost.", "localhost")]

@@ -52,7 +52,7 @@ async def _once(
     ctx = (ssl_context or ssl.create_default_context()) if tls else None
     host, authority = host_and_authority(parts)
     reader, writer = await asyncio.open_connection(
-        host, port, ssl=ctx, server_hostname=host if tls else None
+        host, port, ssl=ctx, server_hostname=(host.rstrip(".") or host) if tls else None
     )
     try:
         target = quote_target(parts.path, parts.query)

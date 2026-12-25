@@ -347,7 +347,8 @@ class Session:
                 host,
                 port,
                 ssl=self._ssl_context() if tls else None,
-                server_hostname=host if tls else None,
+                # A certificate names no trailing dot. Never "", which would check no name at all.
+                server_hostname=(host.rstrip(".") or host) if tls else None,
                 happy_eyeballs_delay=0.25,
             )
         return _Conn(key, reader, writer)
