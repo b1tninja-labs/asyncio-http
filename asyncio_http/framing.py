@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from urllib.parse import SplitResult, quote
 
 __all__ = [
+    "MAX_HEAD",
     "MAX_HEADERS",
     "MAX_LINE",
     "ClientError",
@@ -30,8 +31,10 @@ __all__ = [
     "read_trailers",
 ]
 
-MAX_LINE = 65536
-MAX_HEADERS = 256
+# aiohttp's bounds for a line or field and for the number of fields, and a bound on the section as a whole.
+MAX_LINE = 8190
+MAX_HEADERS = 128
+MAX_HEAD = 65536
 
 
 class ClientError(Exception):
@@ -178,10 +181,14 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, list[tuple[byt
     connection ends before the first byte.
     """
     bare_lf = False
+    size = 0
 
     async def line(*, first: bool = False) -> bytes:
-        nonlocal bare_lf
+        nonlocal bare_lf, size
         raw = await _terminated(reader, first=first)
+        size += len(raw)
+        if size > MAX_HEAD:
+            raise HTTPError("header section too large")
         if raw.endswith(b"\r\n"):
             return _checked(raw[:-2])
         bare_lf = True
@@ -195,7 +202,10 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, list[tuple[byt
             if not fields:
                 raise HTTPError("whitespace before the first header field")
             name, value = fields[-1]
-            fields[-1] = (name, (value + b" " + text.strip()).strip())
+            value = (value + b" " + text.strip()).strip()
+            if len(name) + len(value) > MAX_LINE:
+                raise HTTPError("header field too long")
+            fields[-1] = (name, value)
             continue
         if len(fields) >= MAX_HEADERS:
             raise HTTPError("too many header fields")
@@ -208,8 +218,14 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, list[tuple[byt
 
 async def read_trailers(reader: asyncio.StreamReader) -> None:
     """Consume the trailer section and the empty line that ends a chunked body (RFC 9112 7.1.2)."""
-    while await read_line(reader):
-        pass
+    count = size = 0
+    while line := await read_line(reader):
+        count += 1
+        size += len(line)
+        if count > MAX_HEADERS:
+            raise HTTPError("too many trailer fields")
+        if size > MAX_HEAD:
+            raise HTTPError("trailer section too large")
 
 
 async def read_body(reader: asyncio.StreamReader, headers: list[tuple[str, str]]) -> bytes:

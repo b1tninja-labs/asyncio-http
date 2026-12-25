@@ -257,3 +257,41 @@ async def test_bare_lf_in_chunk_framing_is_refused_at_once(body: bytes) -> None:
         with pytest.raises(HTTPError):
             async with s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp:
                 await resp.read()
+
+
+def head_with(fields: bytes) -> bytes:
+    return b"HTTP/1.1 200 OK\r\n" + fields + b"Content-Length: 2\r\n\r\nok"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        head_with(b"X: " + b"a" * 8190 + b"\r\n"),  # one line
+        head_with(b"X: " + b"a" * 5000 + b"\r\n " + b"a" * 5000 + b"\r\n"),  # one folded field
+        head_with(b"X: a\r\n" * 128),  # fields
+        head_with((b"X: " + b"a" * 7000 + b"\r\n") * 10),  # the whole section
+        head_with(b"X: a\r\n" + (b" " + b"a" * 100 + b"\r\n") * 700),  # folds without end
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + b"X: a\r\n" * 129 + b"\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+        + (b"X: " + b"a" * 7000 + b"\r\n") * 10
+        + b"\r\n",
+    ],
+    ids=["line", "folded", "count", "section", "folds", "trailer-count", "trailer-size"],
+)
+@pytest.mark.parametrize("through", ["session", "request"])
+async def test_an_oversized_header_section_is_refused(payload: bytes, through: str) -> None:
+    async with serve(payload) as (port, _), Session() as s:
+        url = f"http://127.0.0.1:{port}/"
+        with pytest.raises(HTTPError, match=r"too long|too many|too large"):
+            if through == "session":
+                async with s.get(url, timeout=5) as resp:
+                    await resp.read()
+            else:
+                await request("GET", url, timeout=5)
+
+
+async def test_a_large_but_ordinary_header_section_is_read() -> None:
+    fields = b"Set-Cookie: " + b"a" * 8000 + b"\r\n" + b"X: a\r\n" * 100
+    async with serve(head_with(fields)) as (port, _), Session() as s:
+        async with s.get(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            assert await resp.read() == b"ok"
