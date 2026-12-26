@@ -5,7 +5,7 @@
      the badges stay commented out until the tag exists.
 -->
 
-**Pre-alpha, 0.1.0.** `client.request` (one buffered request per connection, redirects, one
+**Pre-alpha, 0.1.1.** `client.request` (one buffered request per connection, redirects, one
 deadline) and `Session` (connection reuse, streamed response bodies, timeouts) work and have
 tests, as does `asyncio-http get URL`. Several obligations are still only partly met:
 read [ROADMAP.md](ROADMAP.md) for what is missing before depending on any of it.

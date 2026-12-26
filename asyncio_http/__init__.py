@@ -12,7 +12,7 @@ from .client import request
 from .framing import ClientError, ClientResponseError, HTTPError, ServerDisconnectedError, read_body
 from .session import BodyStream, ClientTimeout, Headers, Session, StreamResponse
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BodyStream",
